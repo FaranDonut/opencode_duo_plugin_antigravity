@@ -2,7 +2,7 @@ flowchart TD
   %% OpenCode Duo v3.5.0 — ASD-STE100 English (Hardened Swarm + Shift-Left + Dynamic Sub-Batch Pacing + Ollama qwen3:4b-instruct MCP Enricher)
 
   subgraph S0["0. PREFLIGHT [runner]"]
-    D0["doctor: Git (isGitRepo), CLI, auth_ok, models_ok,<br/>agy-fast, DeepSeek, MiMo, 9-model queue,<br/>Ollama (qwen3:4b-instruct), MCP"]
+    D0["doctor: Git (isGitRepo, git_version), CLI, auth_ok, models_ok,<br/>agy-fast, optional ocr (delegate-only), DeepSeek, MiMo,<br/>9-model queue, Ollama (qwen3:4b-instruct), MCP"]
     D0OK{"All ready?"}
     D0FAIL["exit 127 — ask user:<br/>retry | cancel"]
     D0 --> D0OK
@@ -21,9 +21,11 @@ flowchart TD
 
   subgraph S1A["1A. PLAN [ORCHESTRATOR: Neon High, Plan Mode, read-only]"]
     P1["Enrich w/ CONTEXT_BRIEFING (mandatory Ollama)<br/>Read all relevant source files (skip noise dirs)<br/>Draft/design spec.md, ownership.json (full-swarm|core-first|single),<br/>interfaces.md, handoffs, frozen_files (no repo writes)"]
+    GF["Opt-in Goldfish 1-pass spec gate (EGM)<br/>core-first | >4 files | high-risk | user ask → spec-review.md"]
     PA{"User approval<br/>(plan + cost)"}
     PSTOP["STOP"]
-    P1 --> PA
+    P1 --> GF
+    GF --> PA
     PA -- "revise" --> P1
     PA -- "cancel" --> PSTOP
   end
@@ -31,7 +33,7 @@ flowchart TD
   M1OK -- "Yes" --> P1
 
   subgraph S1B["1B. FOUNDATION + SHIFT-LEFT INIT [ORCHESTRATOR: Helium High]"]
-    B1["Write skeleton (or <=60% core-first modules + stubs), spec/ownership/handoffs → commit BASE_SHA<br/>SHIFT-LEFT: init --baseline-cmd · --strict-plan · --require-plan-approval · Workload Guard<br/>SHA-256 seal (incl. phase1b_core_files & self_test_cmd) · approve-plan · plan-check PASS → open Monitor"]
+    B1["Write skeleton (or <=60% core-first modules + stubs), spec/ownership/handoffs → Walk Test (ICM) → commit BASE_SHA<br/>SHIFT-LEFT: init --baseline-cmd · --strict-plan · --require-plan-approval · Workload Guard<br/>SHA-256 seal (incl. phase1b_core_files & self_test_cmd) · approve-plan · plan-check PASS → open Monitor"]
   end
 
   PA -- "approve (exit_plan_mode)" --> B1
@@ -71,7 +73,7 @@ flowchart TD
   CG -- "Yes" --> IG
 
   subgraph S3A["3A. AUDIT [Helium XHigh, read-only subagent]"]
-    AU["verify (test.log, ownership SHA-256), git diff (+ phase1b_core_files if core-first), bug hunt (F-xx + file:line + evidence)<br/>write findings.md (7-col/block) & audit-report.md → audit-check"]
+    AU["Optional ocr delegate (preview+rule, (path,status), no fix) → git diff (+ phase1b_core_files if core-first)<br/>verify (test.log, ownership SHA-256) · bug hunt · Drift (EGM) & Material Behavior<br/>write findings.md (7-col/block, normalized severity) & compact audit-report.md → audit-check"]
     AUOK{"Valid?"}
     AURET["round < 2 → +1 audit round<br/>(still invalid → REJECT)"]
     AU --> AUOK

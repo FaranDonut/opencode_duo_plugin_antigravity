@@ -75,6 +75,7 @@ Mandatory invariants:
 3. **Shared Read-Only Context:** Lanes may read non-secret source files, `interfaces.md`, `context-briefing.md`, and `runner/peer-context-agent-0X.md`.
 4. **Evidence-Based Decisions:** `READY` marks lane completion only. `PASS` requires `state.integration.passed === true` with matching `state.integration.iteration`. It also requires zero violations, zero open `CRITICAL`/`MAJOR` findings (`MINOR`/`INFO` allowed), active-iteration `state.last_verify.passed === true`, non-empty `audit-report.md`, `state.audit_valid === true`, and user approval. `REWORK` requires concrete `file:line` locations and reproduction evidence in `iter-XX/findings.md`.
 5. **Hard Stop on Limits & Failures:** Stop (`exit 127`) if preflight lacks two distinct primaries, Ollama (`qwen3:4b-instruct`), or MCP. Stop (`exit 2`) after rework #3, replan #3, `swarm_runs >= 7`, or budget exhaustion unless `--force-override` is approved. On `STOP_ESCALATION` (`exit 43`) or `REJECT`, enter Plan Mode and escalate. Never switch Phase 2 coding silently to `Helium High`. Record bypass flags (`--force-pass`, `--force-override`, `--allow-unverified-findings`, `--allow-imbalanced`, `--no-syntax-check`, `--no-cross-lane-check`, `--allow-no-change`, `--skip-ollama`, `--allow-no-commit`) in `state.bypassed_guards`.
+6. **Optional Review & Context Gates:** Phase 3A `ocr` is optional, read-only, and `delegate-only` (no API key, native mode, analysis flag, or auto-fix). Phase 1A Goldfish spec gate is opt-in (one pass, zero prior chat history, read-only). Phase 1B `handoff.md` must pass the cold-start Walk Test before `init`.
 
 Security baseline (`v3.5.0`):
 - `assertSafeChildPath` calls `lstatSync` on every segment, rejects dangling symlinks and parent junctions, and checks `realpathSync` confinement.
@@ -97,7 +98,7 @@ node "C:\Users\Asus\.gemini\config\plugins\opencode-duo\skills\opencode-duo\scri
 ```
 
 1. Check Git (`isGitRepo`), branch, working tree, OpenCode CLI, `auth_ok`, `models_ok`, `agy-fast`, DeepSeek (`A1`), MiMo (`A2`), 9-model queue, Ollama (`qwen3:4b-instruct`), and MCP.
-2. Require `ok: true`, `ready: true`, `primaries_ready: true`, `dual_lane_ready: true`, `ollama.ok: true`, and `mcp.ok: true`. Missing queue models become `UNAVAILABLE` without failing preflight.
+2. Require `ok: true`, `ready: true`, `primaries_ready: true`, `dual_lane_ready: true`, `ollama.ok: true`, and `mcp.ok: true`. Missing queue models become `UNAVAILABLE` without failing preflight. The `ocr` field (`delegate_ready`, `mode: "delegate-only"`) is informational and never blocks preflight.
 3. **Warning:** If preflight fails (`exit 127`), stop and ask the user: `retry | cancel`. Never degrade to one lane silently.
 4. Use `--skip-ollama` only in offline mock tests. It records `skip-ollama` in `state.bypassed_guards` during runs.
 5. Tell the user once that free-tier models have rate limits and do not fit sensitive private code.
@@ -133,6 +134,15 @@ Do not write repository files in Phase 1A. Draft a complete blueprint without pl
 7. Draft security/concurrency/edge-case risks, measurable `AC-1..N`, and concrete verification commands.
 8. Draft the Phase 1B foundation blueprint (skeleton/stubs for `"full-swarm"`, or full core modules plus leaf stubs for `"core-first"`) and exact `frozen_files`.
 9. Base the plan solely on direct reading and independent verification.
+9.5. **Opt-in 1-Pass Goldfish Spec Gate (EGM pattern):**
+    - **Trigger:** Run when ANY holds: `"core-first"` mode, `> 4` editable files across lanes, auth/secrets/DB/concurrency/locking/public API changes, or explicit user request. Skip `<= 2`-file or `"mode": "single"` tasks unless requested.
+    - **Isolation:** Spawn exactly 1 fresh read-only subagent with zero Phase 1A chat transcript. Pass only drafted `spec.md`, `ownership.json`, `interfaces.md`, and referenced source paths.
+    - **4-Check Rubric (max 1 pass, no debate loop):**
+      1. Unstated assumptions, ambiguous terms, and incomplete error contracts.
+      2. Contradictions across `spec.md`, `interfaces.md`, and `ownership.json` (including hidden cross-lane coupling).
+      3. Missing edge cases, security risks, or concurrency failure modes.
+      4. Verification gap: confirm `--baseline-cmd`, `AC-1..N`, and `self_test_cmd` build and test every modified target.
+    - Save concise output (when run) to optional `.duo-loop/<TASK-ID>/spec-review.md`. `Neon High` resolves valid items before Step 10 approval; the user stays final owner.
 10. **User Plan & Cost Approval:** Ask the user to approve the plan and cost:
     - `revise` → stay in Phase 1A.
     - `cancel` → stop.
@@ -143,7 +153,11 @@ Do not write repository files in Phase 1A. Draft a complete blueprint without pl
 1. In `"full-swarm"` mode, write only skeletal foundation code (directories, stubs, interfaces, types, signatures, test scaffolding). In `"core-first"` mode, implement `phase1b_core_files` fully (frozen after `BASE_SHA`) and write only stubs for lane files.
 2. Run foundation checks and confirm exit `0`.
 3. Commit the baseline (`BASE_SHA`) on the task branch. Confirm `.duo-loop/` is in `.gitignore`.
-4. Write `spec.md`, `ownership.json`, `interfaces.md`, `agent-01/handoff.md`, and `agent-02/handoff.md` into `.duo-loop/<TASK-ID>/`.
+4. Write `spec.md`, `ownership.json`, `interfaces.md`, `agent-01/handoff.md`, and `agent-02/handoff.md` into `.duo-loop/<TASK-ID>/`. Before `init`, run the **Cold-Start Walk Test (ICM pattern)** using `agent-0X/handoff.md` and referenced paths alone:
+   - Entry point and ordered steps are unambiguous without prior chat history.
+   - Every referenced path exists and matches `ownership.json`.
+   - `allowlist` vs `frozen_files` boundaries are explicit.
+   - `self_test_cmd` is concrete with zero `TBD` or `TODO` placeholders.
 5. Initialize the swarm with Shift-Left init gates and limits:
    ```powershell
    node "C:\Users\Asus\.gemini\config\plugins\opencode-duo\skills\opencode-duo\scripts\opencode_runner.mjs" init --cwd "<REPO>" --task "<TASK-ID>" --ownership "<REPO>\.duo-loop\<TASK-ID>\ownership.json" --interfaces "<REPO>\.duo-loop\<TASK-ID>\interfaces.md" --baseline-cmd "<test/build command>" --strict-plan --require-plan-approval --max-rework 3 --max-replan 3 --max-swarm-runs 7 --max-repair-per-batch 3 --max-model-switch-per-batch 3 --tag "<TASK-ID>-foundation-v1" --frozen-files "src/contract.ts,tests/acceptance.test.ts"
@@ -246,12 +260,23 @@ Temporary failures (`429`, `5xx`, network, timeout, stall, context overflow, aut
 
 ## 9. Phase 3A — Independent Audit (`Helium XHigh`, Read-Only Subagent)
 
-1. Run `git diff <foundation_commit>` and inspect the integrated result. In `"core-first"` mode, also read and audit every file in `phase1b_core_files` directly to prevent Helium-family blind spots.
+1. Run `git diff <foundation_commit>` and inspect the integrated result. In `"core-first"` mode, read and audit every file in `phase1b_core_files` directly to prevent Helium-family blind spots.
+1A. **Optional OCR Delegation Lens** (run only when `ocr.delegate_ready === true`; never hard-stop on failure):
+    - Pick the target mode: uncommitted workspace uses `ocr delegate preview --format json`. Committed changes use `ocr delegate preview --format json --from <foundation_commit> --to HEAD`. Mixed state runs **both** because range mode excludes staged, unstaged, and untracked files.
+    - Read the exact JSON fields from `ocr delegate preview --format json` (check `ocr delegate preview --help` if unsure). Track checklist identity as **`(path, status)`** to keep staged delete plus untracked recreation distinct. Record `total_files`, `reviewed_files`, `skipped_files` (with concrete reason per file), and `coverage_rate`.
+    - Run `ocr delegate rule --format json` with the exact same `--from`/`--to` flags as `preview`. Chunk file-path arguments well inside Windows command-line limits. Interpret non-English rules accurately and write all outputs in the task language.
+    - Fetch diffs with `git --no-pager diff --no-ext-diff --no-textconv --no-color` (range: `<merge_base>..<to>`; workspace: `HEAD` plus direct untracked reads). Inspect the old side of `deleted` files as drift context without counting them in `reviewed_files`.
+    - In `"core-first"` mode, read every `phase1b_core_files` file directly. Optionally pass those paths to `ocr delegate rule --format json` for checklist rules.
+    - If `ocr` is missing, `git < 2.41`, or delegation fails/times out, log `ocr_mode: skipped` and `ocr_skip_reason` in `iter-XX/audit-report.md`. Then continue with standard `git diff` and `verify`.
 2. Run independent verification (verifies `ownership_sha256` inside lock):
    ```powershell
    node "C:\Users\Asus\.gemini\config\plugins\opencode-duo\skills\opencode-duo\scripts\opencode_runner.mjs" verify --cwd "<REPO>" --task "<TASK-ID>" --cmd "<test/build command>"
    ```
 3. Audit cross-module consistency, ownership, and `frozen_files`. Do not edit source code.
+3A. **Evidence Gate, Severity Normalization, Drift & Behavior Impact:**
+    - Treat every OCR hit as a hypothesis. Verify it against code and `iter-XX/test.log` with concrete `file:line` and factual evidence (`>= 10` chars). Discard false positives silently to protect `rework <= 3`.
+    - Normalize OCR severities in 7-column `iter-XX/findings.md` to `CRITICAL`, `MAJOR`, `MINOR`, or `INFO`. Map `critical` → `CRITICAL` and `high` → `MAJOR`. Map `medium` → `MAJOR` only for verified defects violating `AC-1..N`; else `MINOR`. Map `low` → `MINOR` or `INFO`.
+    - **Spec & Interface Drift (EGM pattern) + Material Behavior Changes:** Compare integrated code against `spec.md` (`AC-1..N`, frozen boundaries), `interfaces.md`, and callers. Write compact sections in `iter-XX/audit-report.md` (far under `24 KB`; never paste raw rule JSON). Log blocking drift as `F-xx` in `findings.md`.
 4. Record `F-xx` findings in `iter-XX/findings.md` (7-column table or heading/bullet block with `Severity:` and `Status:`). Save `iter-XX/test.log` and `iter-XX/audit-report.md`.
 5. Validate audit artifacts (skips code fences/comments, rejects malformed non-empty files):
    ```powershell
@@ -259,7 +284,7 @@ Temporary failures (`429`, `5xx`, network, timeout, stall, context overflow, aut
    ```
    - Invalid once (`round < 2`) → run one more audit round (`AUDIT_INVALID_RETRY`).
    - Still invalid → `REJECT` (`AUDIT_INVALID_EXHAUSTED`) and escalate to the user.
-6. Call `enter_plan_mode` to return to `Neon High`.
+6. Call `enter_plan_mode` to return to `Neon High`. Phase 3B continues using `eval-update` unchanged (`audit-report.md` and `findings.md` stay backward-compatible).
 
 ## 10. Phase 3B — Decision (`Neon High`, Same Session as Phase 1A)
 

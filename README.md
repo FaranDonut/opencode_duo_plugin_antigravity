@@ -39,6 +39,11 @@ This README summarizes setup, commands, exit codes, and layout. See [SKILL.md](.
 - Tuned settings: `think=false`, `num_ctx=6144`, `num_predict=2048`, `temperature=0.0`, `repeat_penalty=1.1`, `num_gpu=auto` (`OLLAMA_NUM_GPU`), `15 KB` chunks, 4-field JSON schema, `keep_alive="10m"`, and `300s`/`90s` timeouts.
 - Server env vars: `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`.
 - Pre-Phase-2 unload calls `keep_alive=0` before spawning OpenCode lanes.
+- **Optional Phase 3A OCR (`delegate-only`):** Install `@alibaba-group/open-code-review` (`npm install -g @alibaba-group/open-code-review`) with `Git >= 2.41`. No API key or OCR configuration is needed in delegation mode; optional `<repo>/.opencodereview/rule.json` follows https://open-codereview.ai. Override binary path with `OCR_BIN`.
+- **Built-in Patterns & References:** No runtime plugin installs are required.
+  - [alibaba/open-code-review](https://github.com/alibaba/open-code-review): optional read-only `delegate-only` preview/rule lens in Phase 3A.
+  - [google/elephant-goldfish-model](https://github.com/google/elephant-goldfish-model): opt-in 1-pass Phase 1A Goldfish spec gate plus Phase 3A Spec & Interface Drift check.
+  - [RinDig/icm-architect](https://github.com/RinDig/icm-architect): handoff catalog plus Phase 1B cold-start Walk Test (optional strictly outside the loop for messy repos).
 
 ## Activation & Stop Phrases
 

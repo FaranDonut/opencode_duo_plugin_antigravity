@@ -286,6 +286,18 @@ function killProcessTreeAsync(pid) {
   return Promise.resolve();
 }
 
+function resolveOcrBinary() {
+  if (process.env.OCR_BIN !== undefined && String(process.env.OCR_BIN).trim() !== '') {
+    const raw = String(process.env.OCR_BIN).trim();
+    try {
+      return fs.existsSync(raw) && fs.statSync(raw).isFile() ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+  return resolveBinary('ocr');
+}
+
 function resolveOpenCodeBinary() {
   if (process.env.OPENCODE_BIN && fs.existsSync(process.env.OPENCODE_BIN)) {
     return process.env.OPENCODE_BIN;
@@ -474,6 +486,59 @@ async function cmdDoctor(opts = {}) {
   const branchRes = isGitRepo ? runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']) : { ok: false, stdout: null };
   const statusRes = isGitRepo ? runGit(cwd, ['status', '--short'], { trim: false }) : { ok: false, stdout: '' };
 
+  let gitVersion = null;
+  let gitOk = false;
+  if (gitPath) {
+    try {
+      const gvRes = runGit(cwd, ['--version']);
+      if (gvRes.ok && gvRes.stdout) {
+        const gm = gvRes.stdout.match(/\b(\d+\.\d+(?:\.\d+)?)\b/);
+        if (gm) {
+          const parts = gm[1].split('.');
+          gitVersion = parts.length === 2 ? `${gm[1]}.0` : gm[1];
+          gitOk = compareVersionDesc(gitVersion, '2.41.0') <= 0;
+        }
+      }
+    } catch {
+      gitVersion = null;
+      gitOk = false;
+    }
+  }
+
+  const ocrPath = resolveOcrBinary();
+  let ocrVersion = null;
+  if (ocrPath) {
+    try {
+      const ocrVerRes = await spawnBinary(ocrPath, ['--version'], cwd, 10);
+      if (!ocrVerRes.timedOut && ocrVerRes.status === 0 && ocrVerRes.stdout) {
+        const firstLine = ocrVerRes.stdout.trim().split(/\r?\n/)[0]?.trim() || '';
+        ocrVersion = firstLine || null;
+      }
+    } catch {
+      ocrVersion = null;
+    }
+  }
+  const ocrDelegateReady = Boolean(ocrPath && ocrVersion !== null && gitOk);
+  const ocrNote = ocrDelegateReady
+    ? null
+    : !ocrPath
+      ? 'Optional: install @alibaba-group/open-code-review (with Git >= 2.41) for Phase 3A delegation audit; no API key required.'
+      : ocrVersion === null
+        ? 'Optional: ocr binary found, but ocr --version failed; skipping Phase 3A delegation audit.'
+        : `Optional: Git >= 2.41.0 required for ocr delegate-only mode (found ${gitVersion || 'unknown'}).`;
+  const ocr = {
+    ok: true,
+    optional: true,
+    available: Boolean(ocrPath),
+    cli_path: ocrPath || null,
+    version: ocrVersion,
+    git_version: gitVersion,
+    git_ok: gitOk,
+    delegate_ready: ocrDelegateReady,
+    mode: 'delegate-only',
+    note: ocrNote,
+  };
+
   const queueResolved = resolveAvailableModels(allModels, DEFAULT_AGENT_PRIMARIES);
   const primaryAvailable = queueResolved.primaries['agent-01'].available;
   const fallbackAvailable = queueResolved.primaries['agent-02'].available;
@@ -519,6 +584,7 @@ async function cmdDoctor(opts = {}) {
       cli_path: agyFastPath || null,
       decoupled: true,
     },
+    ocr,
     ollama,
     mcp: {
       ok: mcpOk,
@@ -2604,6 +2670,7 @@ function cmdHelp() {
     '',
     'Environment:',
     '  OPENCODE_BIN            Optional explicit path to the OpenCode CLI binary (overrides auto-detection).',
+    '  OCR_BIN                 Optional explicit path to the `ocr` CLI binary for Phase 3A delegate-only checks.',
     '  DUO_SKIP_OLLAMA_UNLOAD  Set to 1 to skip unloading local Ollama before Phase 2 swarm spawn.',
     '',
     'Commands:',

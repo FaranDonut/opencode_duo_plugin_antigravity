@@ -2915,7 +2915,149 @@ try {
     console.log('PASS S50: Core-First profile (50/25/25 guard, 55% warn, 60% hard cap, min 20%/lane, frozen core exit 3, clean integration)');
   }
 
-  console.log('\nPASS: All 50 Restricted Parallel Swarm v3.5.0 scenarios succeeded.');
+  // S51: Optional OCR delegate-only doctor checks (OCR_BIN no-fallback) & v3.5 audit-report/findings compatibility
+  {
+    const s51Repo = path.join(tmpRoot, 'repo-S51');
+    fs.mkdirSync(path.join(s51Repo, 'src'), { recursive: true });
+    initGitRepo(s51Repo);
+
+    const makeMockOcr = (name, versionText, exitCode) => {
+      const jsPath = path.join(tmpRoot, `mock_ocr_${name}.mjs`);
+      const body = [
+        "const args = process.argv.slice(2);",
+        "if (args[0] === '--version') {",
+        ...(versionText ? [`  process.stdout.write(${JSON.stringify(versionText + '\n')});`] : []),
+        `  process.exit(${exitCode});`,
+        "}",
+        "process.exit(1);",
+      ].join('\n');
+      fs.writeFileSync(jsPath, body + '\n', 'utf8');
+      if (IS_WIN) {
+        const shim = path.join(tmpRoot, `mock_ocr_${name}.cmd`);
+        fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, 'utf8');
+        return shim;
+      }
+      const sh = path.join(tmpRoot, `mock_ocr_${name}.sh`);
+      fs.writeFileSync(sh, `#!/usr/bin/env sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, 'utf8');
+      fs.chmodSync(sh, 0o755);
+      return sh;
+    };
+
+    const missingOcrPath = path.join(tmpRoot, IS_WIN ? 'does-not-exist-ocr.cmd' : 'does-not-exist-ocr.sh');
+    const ocrOkBin = makeMockOcr('ok', 'ocr v1.15.2', 0);
+    const ocrErrBin = makeMockOcr('err', '', 1);
+
+    // T1 (S51-OCR-MISSING): explicit OCR_BIN pointing to nonexistent path never falls back to PATH
+    const dMissing = runRunner(['doctor', '--cwd', s51Repo, '--skip-ollama'], {
+      OPENCODE_BIN: mockBin,
+      OCR_BIN: missingOcrPath,
+    });
+    assert.equal(dMissing.exitCode, 0, JSON.stringify(dMissing.json));
+    assert.equal(dMissing.json.ready, true);
+    assert.equal(dMissing.json.ocr.ok, true);
+    assert.equal(dMissing.json.ocr.optional, true);
+    assert.equal(dMissing.json.ocr.available, false);
+    assert.equal(dMissing.json.ocr.cli_path, null);
+    assert.equal(dMissing.json.ocr.version, null);
+    assert.equal(dMissing.json.ocr.delegate_ready, false);
+    assert.equal(dMissing.json.ocr.mode, 'delegate-only');
+    assert.ok(typeof dMissing.json.ocr.note === 'string' && dMissing.json.ocr.note.length > 0);
+
+    // T2 (S51-OCR-OK): mocked ocr returning version
+    const dOk = runRunner(['doctor', '--cwd', s51Repo, '--skip-ollama'], {
+      OPENCODE_BIN: mockBin,
+      OCR_BIN: ocrOkBin,
+    });
+    assert.equal(dOk.exitCode, 0, JSON.stringify(dOk.json));
+    assert.equal(dOk.json.ready, true);
+    assert.equal(dOk.json.ocr.optional, true);
+    assert.equal(dOk.json.ocr.available, true);
+    assert.equal(dOk.json.ocr.version, 'ocr v1.15.2');
+    assert.equal(dOk.json.ocr.mode, 'delegate-only');
+    assert.equal(dOk.json.ocr.delegate_ready, dOk.json.ocr.git_ok);
+    if (dOk.json.ocr.delegate_ready) assert.equal(dOk.json.ocr.note, null);
+
+    // T3 (S51-OCR-ERR): mocked ocr exiting 1 on --version never blocks doctor
+    const dErr = runRunner(['doctor', '--cwd', s51Repo, '--skip-ollama'], {
+      OPENCODE_BIN: mockBin,
+      OCR_BIN: ocrErrBin,
+    });
+    assert.equal(dErr.exitCode, 0, JSON.stringify(dErr.json));
+    assert.equal(dErr.json.ready, true);
+    assert.equal(dErr.json.ocr.optional, true);
+    assert.equal(dErr.json.ocr.available, true);
+    assert.equal(dErr.json.ocr.version, null);
+    assert.equal(dErr.json.ocr.delegate_ready, false);
+    assert.equal(dErr.json.ocr.mode, 'delegate-only');
+    assert.ok(typeof dErr.json.ocr.note === 'string' && dErr.json.ocr.note.length > 0);
+
+    // T4 (S51-AUDIT-LEGACY): audit-check passes with legacy minimal audit-report.md
+    const tLeg = setupSwarm(tmpRoot, mockBin, 'S51-LEGACY');
+    const legVerify = runRunner(['verify', '--cwd', tLeg.repoDir, '--task', 'S51-LEGACY', '--cmd', 'node -e "process.exit(0)"'], tLeg.env);
+    assert.equal(legVerify.exitCode, 0, JSON.stringify(legVerify.json));
+    const legIterDir = path.join(tLeg.taskDir, 'iter-01');
+    fs.writeFileSync(path.join(legIterDir, 'audit-report.md'), '# Audit Report\n\nLegacy minimal report.\n', 'utf8');
+    fs.writeFileSync(path.join(legIterDir, 'findings.md'), [
+      '# Audit Findings',
+      '',
+      '| ID | Severity | Status | Lane | Location (`file:line`) | Description | Evidence / Repro |',
+      '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+      '',
+    ].join('\n'), 'utf8');
+    const legAc = runRunner(['audit-check', '--cwd', tLeg.repoDir, '--task', 'S51-LEGACY'], tLeg.env);
+    assert.equal(legAc.exitCode, 0, JSON.stringify(legAc.json));
+    assert.equal(legAc.json.status, 'AUDIT_VALID');
+
+    // T5 (S51-AUDIT-V35-OCR): audit-check passes with new compact audit-report.md and normalized 7-column findings.md
+    const tNew = setupSwarm(tmpRoot, mockBin, 'S51-NEW');
+    const newVerify = runRunner(['verify', '--cwd', tNew.repoDir, '--task', 'S51-NEW', '--cmd', 'node -e "process.exit(0)"'], tNew.env);
+    assert.equal(newVerify.exitCode, 0, JSON.stringify(newVerify.json));
+    const newIterDir = path.join(tNew.taskDir, 'iter-01');
+    fs.writeFileSync(path.join(newIterDir, 'audit-report.md'), [
+      '# Audit Report: S51-NEW — Iteration 01',
+      '',
+      '## Summary',
+      '- Audited dual-lane result with optional OCR delegation lens and EGM drift check.',
+      '',
+      '## Coverage & Audit Lens',
+      '- `ocr_mode`: `delegate`',
+      '- `ocr_skip_reason`: `none`',
+      '- `preview_mode`: `range`',
+      '- `total_files`: `2` | `reviewed_files`: `2` | `skipped_files`: `0` | `coverage_rate`: `100%`',
+      '- `skipped_details`: `none`',
+      '- `core_first_files_audited`: `none`',
+      '',
+      '## Spec & Interface Drift',
+      '| Artifact / Contract | Status | Code Location | Notes / Linked `F-xx` |',
+      '| :--- | :--- | :--- | :--- |',
+      '| `AC-1` | MATCH | `src/a1.js:1` | Baseline export verified |',
+      '',
+      '## Material Behavior Changes',
+      '- `None`',
+      '',
+      '## Verification Reference',
+      '- `test.log`: `iter-01/test.log` (`PASS`)',
+      '- `ownership_sha256`: `MATCH`',
+      '- `findings.md`: `1 CRITICAL, 1 MAJOR, 1 MINOR, 1 INFO`',
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(newIterDir, 'findings.md'), [
+      '# Audit Findings: S51-NEW — Iteration 01',
+      '',
+      '| ID | Severity | Status | Lane | Location (`file:line`) | Description | Evidence / Repro |',
+      '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+      '| F-01 | CRITICAL | OPEN | agent-01 | `src/a1.js:1` | Guard check missing | Verified `node -e` returned exit 1 on empty payload |',
+      '| F-02 | MAJOR | OPEN | agent-01 | `src/a1.js:1` | Edge case mismatch | Assert expected `ok: true`, actual returned `false` |',
+      '| F-03 | MINOR | OPEN | agent-02 | `src/a2.js:1` | Naming drift note | Export `a2` differs from `spec.md` prose summary |',
+      '| F-04 | INFO | OPEN | agent-02 | `src/a2.js:1` | Style observation | Line uses `export const a2` without JSDoc header |',
+    ].join('\n'), 'utf8');
+    const newAc = runRunner(['audit-check', '--cwd', tNew.repoDir, '--task', 'S51-NEW'], tNew.env);
+    assert.equal(newAc.exitCode, 0, JSON.stringify(newAc.json));
+    assert.equal(newAc.json.status, 'AUDIT_VALID');
+
+    console.log('PASS S51: OCR delegate-only doctor checks (missing/ok/err, OCR_BIN no-fallback) & legacy/v3.5 audit-report compatibility');
+  }
+
+  console.log('\nPASS: All 51 Restricted Parallel Swarm v3.5.0 scenarios succeeded.');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

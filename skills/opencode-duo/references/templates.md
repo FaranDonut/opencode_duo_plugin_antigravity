@@ -72,6 +72,18 @@ See `ownership.json` (exact file paths, immutable per lane).
 ```
 *(`opencode_runner.mjs plan-check` verifies every section and rejects `TBD` or `TODO:` placeholders outside code blocks.)*
 
+### 1.1 `spec-review.md` *(optional — Phase 1A Goldfish 1-pass output)*
+
+```markdown
+# Spec Review (Goldfish 1-Pass): <TASK-ID>
+- **Status:** CLEAR | REVISE_RECOMMENDED
+- **Reviewed Artifacts:** `spec.md`, `ownership.json`, `interfaces.md`, `<source paths>`
+## 1. Unstated Assumptions & Ambiguities
+## 2. Contract Contradictions / Hidden Coupling
+## 3. Missing Edge Cases, Security & Concurrency Risks
+## 4. Verification Gaps (`--baseline-cmd`, `AC-1..N`, `self_test_cmd`)
+```
+
 ---
 
 ## 2. `ownership.json` (Immutable Exact-File Ownership)
@@ -131,6 +143,15 @@ See `ownership.json` (exact file paths, immutable per lane).
 ```markdown
 # Handoff: <TASK-ID> — <agent-01|agent-02> (Iteration <XX>)
 
+## Orientation & Context Index
+- **Objective:** <1-2 sentence lane goal>
+- **Exact Allowlist:** `<exact/file/path>`
+- **Relevant `interfaces.md` Sections:** `<section names>`
+- **Ordered Tasks:** 1) `<step 1>` → 2) `<step 2>`
+- **Exact `self_test_cmd`:** `<self-test command>`
+- **Done Criteria:** <verifiable completion condition>
+- *Read catalog-pointed files and contract sections first; do not bulk-load unrelated repository docs.*
+
 Read `.duo-loop/<TASK-ID>/spec.md`, `.duo-loop/<TASK-ID>/ownership.json`, and `.duo-loop/<TASK-ID>/interfaces.md`.
 
 ## Lane Tasks
@@ -151,6 +172,12 @@ Read `.duo-loop/<TASK-ID>/spec.md`, `.duo-loop/<TASK-ID>/ownership.json`, and `.
 ## Mandatory Constraints
 - Do not touch files outside your allowlist or `Frozen Files`.
 - Run your self-test before reporting ready: `<self-test command>`.
+
+## Walk Test (Phase 1B Pre-Init Check)
+- [ ] Entry point and task order are unambiguous without prior chat history.
+- [ ] Every referenced path exists and matches `ownership.json`.
+- [ ] `allowlist` vs `frozen_files` boundaries are explicit.
+- [ ] `self_test_cmd` is concrete with zero `TBD` / `TODO` placeholders.
 ```
 
 ---
@@ -185,6 +212,36 @@ Heading/bullet block format is also accepted (any `#{1,6}` heading closes the pr
 ```
 
 > **Deterministic Validation (`audit-check` & `eval-update`):** `findings.md` is required every iteration (empty table allowed for zero findings). Parser ignores fenced code blocks and HTML comments, preserves escaped `\|` and backtick pipes, merges duplicate IDs to highest severity/`OPEN`, and rejects malformed non-empty files. Missing `Severity` on `OPEN` findings or unknown non-closed statuses block `PASS`. Each `F-xx` in `--open-findings` needs a real `file:line` or symbol anchor and factual evidence (`>= 10` chars; no placeholders).
+
+Compact `iter-XX/audit-report.md` template (`<= ~3 KB` typical; stays inside Monitor's `24 KB` tail limit; never paste raw OCR rule JSON):
+
+```markdown
+# Audit Report: <TASK-ID> — Iteration <XX>
+
+## Summary
+- <Concise outcome, scope audited, and key verified risks>
+
+## Coverage & Audit Lens
+- `ocr_mode`: `delegate` | `skipped`
+- `ocr_skip_reason`: `none` | `<concrete reason>`
+- `preview_mode`: `workspace` | `range` | `mixed` | `none`
+- `total_files`: `<N>` | `reviewed_files`: `<N>` | `skipped_files`: `<N>` | `coverage_rate`: `<pct>%`
+- `skipped_details`: `none` | `<path (status): reason>`
+- `core_first_files_audited`: `none` | `<comma-separated paths>`
+
+## Spec & Interface Drift
+| Artifact / Contract | Status | Code Location | Notes / Linked `F-xx` |
+| :--- | :--- | :--- | :--- |
+| `AC-1` | MATCH | `src/file.ts:42` | <brief note> |
+
+## Material Behavior Changes
+- `None` (or bullet: affected workflow, before → after, supporting `file:line`)
+
+## Verification Reference
+- `test.log`: `iter-XX/test.log` (`PASS` | `FAIL`)
+- `ownership_sha256`: `MATCH` | `MISMATCH`
+- `findings.md`: `<count by severity>`
+```
 
 ---
 
