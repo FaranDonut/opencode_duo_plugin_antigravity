@@ -1,0 +1,99 @@
+flowchart TD
+  %% OpenCode Duo v3.0 — Shift-Left + Dynamic Sub-Batch Pacing + Hardened Swarm + Ollama qwen3:4b MCP Enricher + Limits & Checkpoints
+
+  subgraph S0["0. PREFLIGHT [runner]"]
+    D0["doctor: Git, CLI, auth, agy-fast,<br/>DeepSeek, MiMo, 9-model queue,<br/>Ollama (qwen3:4b), MCP"]
+    D0OK{"Semua siap?"}
+    D0FAIL["exit 127 — tanya user:<br/>coba lagi | batal"]
+    D0 --> D0OK
+    D0OK -- "Tidak" --> D0FAIL
+  end
+
+  subgraph SMCP["MCP [qwen3:4b — lokal]"]
+    M1["enrich_task_context(entry_files, doc_files)<br/>→ CONTEXT_BRIEFING (retry 1x)"]
+    M1OK{"Berhasil?"}
+    M1FAIL["exit 128 — tanya user:<br/>coba lagi | batal"]
+    M1 --> M1OK
+    M1OK -- "Tidak" --> M1FAIL
+  end
+
+  D0OK -- "Ya" --> M1
+
+  subgraph S1A["1A. PLAN [ORCHESTRATOR: Neon High, Plan Mode, read-only]"]
+    P1["Baca CONTEXT_BRIEFING + discovery penuh<br/>Tulis spec.md, ownership.json, interfaces.md,<br/>handoff A1/A2, frozen_files"]
+    PA{"Approval user<br/>(rencana + biaya)"}
+    PSTOP["STOP"]
+    P1 --> PA
+    PA -- "revisi" --> P1
+    PA -- "batal" --> PSTOP
+  end
+
+  M1OK -- "Ya" --> P1
+
+  subgraph S1B["1B. FOUNDATION + SHIFT-LEFT INIT [ORCHESTRATOR: Helium High]"]
+    B1["Skeleton, stub, test scaffolding → commit BASE_SHA<br/>SHIFT-LEFT: init --baseline-cmd · --strict-plan · Workload Guard<br/>SHA-256 seal · approve-plan · plan-check PASS → buka Monitor"]
+  end
+
+  PA -- "setuju (exit_plan_mode)" --> B1
+
+  subgraph S2["2. SWARM [runner; A1=DeepSeek || A2=MiMo; worktree/branch/lock terpisah]"]
+    PRE["SHIFT-LEFT Pre-Run Gate (--require-plan-check / strict_plan,<br/>plan_approval, swarm_runs <= 7, budget, ownership SHA-256, link node_modules)"]
+    subgraph L1["A1 (DeepSeek)"]
+      A1B["Batch k/N: implement (dynamic sub-batch pacing, 1 iter-XX) → ownership/frozen check<br/>timeout|stall|404 → patch archive, RESET checkpoint, recovery.md, ganti model<br/>SHIFT-LEFT Post-Batch (node --check/JSON · Cross-Lane · batch test) FAIL → repair (<=3) → commit checkpoint"]
+      A1ST["self_test_cmd (repair <=3) → READY + peer-context"]
+      A1B --> A1ST
+    end
+    subgraph L2["A2 (MiMo)"]
+      A2B["Batch k/N: implement (dynamic sub-batch pacing, 1 iter-XX) → ownership/frozen check<br/>timeout|stall|404 → patch archive, RESET checkpoint, recovery.md, ganti model<br/>SHIFT-LEFT Post-Batch (node --check/JSON · Cross-Lane · batch test) FAIL → repair (<=3) → commit checkpoint"]
+      A2ST["self_test_cmd (repair <=3) → READY + peer-context"]
+      A2B --> A2ST
+    end
+    STOPS["HARD STOP: ownership/frozen → exit 3<br/>queue habis / model_switch=3 → exit 43<br/>repair habis → STOP lane exit 1"]
+    CG{"A1.READY && A2.READY?"}
+    CGSTOP["STOP tanpa integrasi<br/>lapor user"]
+    PRE --> A1B
+    PRE --> A2B
+    A1ST --> CG
+    A2ST --> CG
+    CG -- "Tidak" --> CGSTOP
+  end
+
+  B1 --> PRE
+
+  subgraph SINT["INTEGRATION [runner, integration.lock]"]
+    IG["Audit ownership, auto-clean SHA-256, git apply --check,<br/>SHIFT-LEFT cross-lane backstop, test + build"]
+    IGOK{"PASS?"}
+    IGFAIL["exit 1/6 → enter_plan_mode → 3B"]
+    IG --> IGOK
+    IGOK -- "Tidak" --> IGFAIL
+  end
+
+  CG -- "Ya" --> IG
+
+  subgraph S3A["3A. AUDIT [Helium XHigh, subagent read-only]"]
+    AU["verify (test.log), git diff, bug hunt (F-xx + file:baris + bukti)<br/>tulis findings.md & audit-report.md → audit-check"]
+    AUOK{"Valid?"}
+    AURET["+1 putaran audit<br/>(masih gagal → REJECT)"]
+    AU --> AUOK
+    AUOK -- "Tidak" --> AURET
+  end
+
+  IGOK -- "Ya" --> AU
+
+  subgraph S3B["3B. DECIDE [ORCHESTRATOR: Neon High — sesi & Plan Mode SAMA dgn 1A]"]
+    EV{"Keputusan"}
+    PASS["PASS (verify PASS, 0 violation,<br/>0 kritis/mayor) → diff → Human Approval"]
+    RW["REWORK (rework <= 3/tugas, tidak di-reset)<br/>--agents <lane> --keep-active-model"]
+    RP["REPLAN (replan <= 3/tugas, tidak di-reset)<br/>MCP → 1A → approval → 1B (--update-baseline) → 2"]
+    REJ["REJECT (limit habis / tak bisa diperbaiki)<br/>STOP, eskalasi user"]
+    EV -- "PASS" --> PASS
+    EV -- "REWORK" --> RW
+    EV -- "REPLAN" --> RP
+    EV -- "REJECT" --> REJ
+  end
+
+  AUOK -- "Ya (enter_plan_mode)" --> EV
+  IGFAIL --> EV
+  AURET -- "masih gagal" --> REJ
+  RW --> PRE
+  RP --> M1

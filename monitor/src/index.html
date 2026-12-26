@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none';" />
+  <title>OpenCode Duo Monitor</title>
+  <style>/*__CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="top-header">
+      <div class="header-row">
+        <div class="brand-group">
+          <span id="status-dot" class="status-dot tone-idle" aria-hidden="true"></span>
+          <h1 class="app-title">OpenCode Duo</h1>
+          <span class="ro-pill" title="Read-only monitor: does not write files or change state">Read-Only</span>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="btn-poll-toggle" class="icon-btn poll-btn" aria-pressed="true" title="Pause or resume automatic refresh">
+            <span class="poll-dot" aria-hidden="true"></span>
+            <span id="poll-label">Live</span>
+          </button>
+          <button type="button" id="btn-refresh" class="icon-btn" title="Refresh now" aria-label="Refresh monitor data">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="toolbar-row">
+        <div class="selector-group">
+          <label class="sr-only" for="workspace-select">Workspace</label>
+          <select id="workspace-select" class="compact-select" title="Select workspace"></select>
+          <button type="button" id="btn-toggle-path" class="icon-btn subtle" title="Enter repository path manually" aria-expanded="false" aria-controls="manual-path-row" aria-label="Workspace path input">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+          </button>
+        </div>
+        <div id="task-select-wrap" class="selector-group" hidden>
+          <label class="sr-only" for="task-select">Task</label>
+          <select id="task-select" class="compact-select" title="Select TASK-ID"></select>
+        </div>
+      </div>
+
+      <form id="manual-path-row" class="manual-path-row" hidden>
+        <input id="manual-path-input" type="text" class="path-input" aria-label="Repository folder path" placeholder="Repository folder path, e.g. C:\project\repo" autocomplete="off" spellcheck="false" />
+        <button type="submit" class="action-btn">Open</button>
+      </form>
+    </header>
+
+    <div id="toast-bar" class="toast-bar" role="status" aria-live="polite" hidden></div>
+
+    <main id="main-content" class="main-content">
+      <section id="loading-view" class="state-card">
+        <div class="state-title">Loading OpenCode Duo status…</div>
+        <p class="state-desc">Connecting to the read-only monitor server.</p>
+      </section>
+
+      <section id="standby-view" class="state-card" hidden>
+        <div class="standby-badge">Standby</div>
+        <h2 class="state-title" id="standby-title">No active .duo-loop task</h2>
+        <p class="state-desc" id="standby-desc">This panel monitors the loop in read-only mode. It does not modify your code.</p>
+        <div class="standby-meta" id="standby-workspace" hidden></div>
+        <div class="standby-tip">
+          Type <code>/opencode-duo &lt;task&gt;</code> in chat to start a loop, or enter a repo path with the folder icon above.
+        </div>
+      </section>
+
+      <div id="active-view" hidden>
+        <div id="banner-stack" class="banner-stack"></div>
+
+        <section class="stepper-card" aria-label="Loop phase">
+          <div class="stepper-head">
+            <span id="phase-badge" class="phase-badge tone-idle">Idle</span>
+            <span id="last-updated" class="meta-muted">—</span>
+          </div>
+          <ol class="pipeline-stepper" id="pipeline-stepper">
+            <li data-step="1" title="Orchestrator Phase 1: 1A Neon High (Plan Mode) → 1B Helium High (Foundation)"><span class="step-num">1</span><span class="step-label">1A/1B Orch</span></li>
+            <li data-step="2" title="Phase 2 Swarm: A1 DeepSeek || A2 MiMo (checkpoint, repair<=3, switch<=3)"><span class="step-num">2</span><span class="step-label">2 Swarm</span></li>
+            <li data-step="3" title="Phase 3A Read-Only Audit: Helium XHigh (verify + F-xx + audit-check)"><span class="step-num">3</span><span class="step-label">3A Audit</span></li>
+            <li data-step="4" title="Orchestrator Phase 3B Decide: returns to Neon High (same session and Plan Mode as 1A)"><span class="step-num">4</span><span class="step-label">3B Neon (1A)</span></li>
+          </ol>
+          <div id="phase-actor" class="phase-actor meta-muted" aria-live="polite"></div>
+        </section>
+
+        <section class="kpi-grid" aria-label="Metric summary">
+          <div class="kpi-card">
+            <span class="kpi-label">Iteration</span>
+            <span class="kpi-value" id="kpi-iter">0</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Rework</span>
+            <span class="kpi-value" id="kpi-rework">0/0</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Open Findings</span>
+            <span class="kpi-value" id="kpi-findings">0</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Verify</span>
+            <span class="kpi-value" id="kpi-verify">—</span>
+          </div>
+        </section>
+
+        <div class="tabs-shell">
+          <div class="tablist" role="tablist" aria-label="OpenCode Duo monitor details">
+            <button type="button" role="tab" id="tab-overview" data-tab="overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">Overview</button>
+            <button type="button" role="tab" id="tab-findings" data-tab="findings" aria-controls="panel-findings" aria-selected="false" tabindex="-1">Findings <span id="tab-findings-count" class="tab-count" hidden>0</span></button>
+            <button type="button" role="tab" id="tab-logs" data-tab="logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1">Logs</button>
+            <button type="button" role="tab" id="tab-diff" data-tab="diff" aria-controls="panel-diff" aria-selected="false" tabindex="-1">Diff <span id="tab-diff-count" class="tab-count" hidden>0</span></button>
+          </div>
+
+          <div class="tabpanels-grid">
+            <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0">
+              <div class="panel-body">
+                <section class="card swarm-card" id="swarm-lanes-card" hidden>
+                  <div class="card-head">
+                    <h2 class="card-title">Restricted Parallel Swarm</h2>
+                    <span id="swarm-mode-badge" class="phase-badge tone-active">2 LANES</span>
+                  </div>
+                  <div id="swarm-lanes-grid" class="model-tiles"></div>
+                </section>
+
+                <section class="card" id="swarm-queue-card" hidden>
+                  <div class="card-head">
+                    <h2 class="card-title">Shared Fallback Queue (9 Models)</h2>
+                    <span id="swarm-queue-summary" class="meta-muted">—</span>
+                  </div>
+                  <ul id="swarm-queue-list" class="queue-list"></ul>
+                </section>
+
+                <section class="card" id="integration-card" hidden>
+                  <div class="card-head">
+                    <h2 class="card-title">Integration Gate</h2>
+                    <span id="integration-badge" class="phase-badge tone-idle">PENDING</span>
+                  </div>
+                  <dl class="kv-grid" id="integration-kv"></dl>
+                  <div id="integration-conflicts-box" class="failover-reason tone-danger" hidden></div>
+                </section>
+
+                <section class="card model-monitor-card" id="model-monitor-card">
+                  <div class="card-head">
+                    <h2 class="card-title">OpenCode Model Monitor</h2>
+                    <span id="failover-state-badge" class="phase-badge tone-active">PRIMARY ACTIVE</span>
+                  </div>
+                  <div class="model-tiles">
+                    <div class="model-tile" id="primary-model-tile">
+                      <div class="model-tile-head">
+                        <span class="sub-label">Primary</span>
+                        <span id="primary-model-status" class="model-status-pill tone-active">Active</span>
+                      </div>
+                      <div id="primary-model-name" class="model-tile-id">DeepSeek</div>
+                    </div>
+                    <div class="model-tile" id="fallback-model-tile">
+                      <div class="model-tile-head">
+                        <span class="sub-label">Fallback</span>
+                        <span id="fallback-model-status" class="model-status-pill tone-idle">Standby</span>
+                      </div>
+                      <div id="fallback-model-name" class="model-tile-id">MiMo V2.6 Flash</div>
+                    </div>
+                  </div>
+                  <div id="failover-reason-box" class="failover-reason" hidden></div>
+                  <dl class="kv-grid" id="failover-kv"></dl>
+                </section>
+
+                <section class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Task & Baseline</h2>
+                  </div>
+                  <dl class="kv-grid" id="meta-kv"></dl>
+                </section>
+
+                <section class="card" id="objective-card" hidden>
+                  <div class="card-head">
+                    <h2 class="card-title">Objective</h2>
+                  </div>
+                  <p class="prose-text" id="spec-objective"></p>
+                </section>
+
+                <section class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Acceptance Criteria</h2>
+                    <span class="meta-muted" id="ac-summary">0/0</span>
+                  </div>
+                  <ul class="ac-list" id="ac-list"></ul>
+                </section>
+
+                <section class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Scope Guard</h2>
+                    <span id="scope-summary" class="meta-muted"></span>
+                  </div>
+                  <div class="scope-group">
+                    <div class="sub-label">Frozen Files (Read-Only)</div>
+                    <ul class="chip-list" id="frozen-list"></ul>
+                  </div>
+                  <div class="scope-group" id="editable-group" hidden>
+                    <div class="sub-label">Editable Files</div>
+                    <ul class="chip-list" id="editable-list"></ul>
+                  </div>
+                  <div class="scope-group" id="a1-editable-group" hidden>
+                    <div class="sub-label">Agent 01 Editable Allowlist</div>
+                    <ul class="chip-list" id="a1-editable-list"></ul>
+                  </div>
+                  <div class="scope-group" id="a2-editable-group" hidden>
+                    <div class="sub-label">Agent 02 Editable Allowlist</div>
+                    <ul class="chip-list" id="a2-editable-list"></ul>
+                  </div>
+                </section>
+
+                <section class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Loop Timeline</h2>
+                    <span class="meta-muted" id="timeline-count">0 events</span>
+                  </div>
+                  <ol class="timeline-list" id="timeline-list"></ol>
+                </section>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-findings" aria-labelledby="tab-findings" hidden="until-found">
+              <div class="panel-body">
+                <div class="sub-toolbar">
+                  <span class="sub-label">Iteration:</span>
+                  <div id="findings-iter-pills" class="pill-row"></div>
+                </div>
+
+                <section class="card" id="eval-meta-card" hidden>
+                  <dl class="kv-grid" id="eval-meta-kv"></dl>
+                </section>
+
+                <div id="findings-list" class="card-stack"></div>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" hidden="until-found">
+              <div class="panel-body">
+                <div class="sub-toolbar">
+                  <span class="sub-label">Iteration:</span>
+                  <div id="logs-iter-pills" class="pill-row"></div>
+                </div>
+                <div class="log-controls">
+                  <div id="log-source-pills" class="pill-row">
+                    <button type="button" class="seg-pill active" data-log="test_log" aria-pressed="true">test.log</button>
+                    <button type="button" class="seg-pill" data-log="handoff_md" aria-pressed="false">handoff.md</button>
+                    <button type="button" class="seg-pill" data-log="recovery_md" aria-pressed="false">recovery.md</button>
+                    <button type="button" class="seg-pill" data-log="model_switch_log" aria-pressed="false">model-switch.log</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="integration_log" aria-pressed="false" hidden>integration.log</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="baseline_check_log" aria-pressed="false" hidden>baseline-check.log</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="findings_md" aria-pressed="false" hidden>findings.md</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="audit_report_md" aria-pressed="false" hidden>audit-report.md</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="context_briefing_md" aria-pressed="false" hidden>context-briefing.md</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a1_model_switch_log" aria-pressed="false" hidden>A1 switch</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a2_model_switch_log" data-dual-only="true" aria-pressed="false" hidden>A2 switch</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a1_handoff_md" aria-pressed="false" hidden>A1 handoff</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a2_handoff_md" data-dual-only="true" aria-pressed="false" hidden>A2 handoff</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a1_batch_progress_md" aria-pressed="false" hidden>A1 batch</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a2_batch_progress_md" data-dual-only="true" aria-pressed="false" hidden>A2 batch</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a1_peer_context_md" aria-pressed="false" hidden>A1 peer</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a2_peer_context_md" data-dual-only="true" aria-pressed="false" hidden>A2 peer</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a1_recovery_md" aria-pressed="false" hidden>A1 recovery</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a2_recovery_md" data-dual-only="true" aria-pressed="false" hidden>A2 recovery</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a1_stderr" aria-pressed="false" hidden>A1 stderr</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a2_stderr" data-dual-only="true" aria-pressed="false" hidden>A2 stderr</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a1_exec_report_summary" aria-pressed="false" hidden>A1 report</button>
+                    <button type="button" class="seg-pill swarm-only-pill" data-log="a2_exec_report_summary" data-dual-only="true" aria-pressed="false" hidden>A2 report</button>
+                    <button type="button" class="seg-pill" data-log="eval_md" aria-pressed="false">eval.md</button>
+                    <button type="button" class="seg-pill" data-log="exec_stderr" aria-pressed="false">stderr</button>
+                    <button type="button" class="seg-pill" data-log="exec_report_summary" aria-pressed="false">exec-report</button>
+                  </div>
+                  <div class="log-actions">
+                    <button type="button" id="btn-wrap" class="mini-btn" aria-pressed="true">Wrap</button>
+                    <button type="button" id="btn-copy-log" class="mini-btn">Copy</button>
+                  </div>
+                </div>
+                <div class="log-meta-bar">
+                  <span id="log-file-meta" class="meta-muted">—</span>
+                </div>
+                <pre id="log-viewer" class="log-viewer wrap" tabindex="0" aria-label="Log output"></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-diff" aria-labelledby="tab-diff" hidden="until-found">
+              <div class="panel-body">
+                <section class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Git Diff Stat</h2>
+                    <span id="diff-base-label" class="meta-muted">—</span>
+                  </div>
+                  <pre id="diff-stat-pre" class="diff-stat-pre"></pre>
+                </section>
+
+                <section class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Changed Files</h2>
+                    <span id="diff-files-count" class="meta-muted">0 file</span>
+                  </div>
+                  <ul id="diff-files-list" class="diff-files-list"></ul>
+                </section>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+  <script type="module">/*__JS__*/</script>
+</body>
+</html>

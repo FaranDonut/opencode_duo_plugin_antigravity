@@ -1,0 +1,123 @@
+flowchart TD
+  %% OpenCode Duo v2.5.0 — Shift-Left x Dynamic Sub-Batch Pacing x Restricted Parallel Swarm x agy-fast
+
+  subgraph S0["STEP 0: Preflight (doctor + agy-fast decoupled)"]
+    A0["User memanggil /opencode-duo<br/>(auto-co-activate /agy-fast)"]
+    A1["opencode_runner.mjs doctor<br/>Cek Git, CLI, auth, agy-fast,<br/>DeepSeek + MiMo, 9-model queue"]
+    D0{"primaries_ready &amp;<br/>dual_lane_ready?"}
+    E0["STOP: Laporkan ke user<br/>(tolak single-agent fallback)"]
+    A0 --> A1 --> D0
+    D0 -- "Tidak" --> E0
+  end
+
+  subgraph F1A["FASE 1A: ORCHESTRATOR (Neon High) — Mature Planner, Read-Only Plan Mode"]
+    P1["Codebase discovery (agy-fast read-only)<br/>Arsitektur, kontrak, risiko &amp; edge cases"]
+    P2["Decompose 2 workstream seimbang:<br/>spec.md, ownership.json (exact paths),<br/>interfaces.md, handoff A1/A2, frozen_files"]
+    P1 --> P2
+  end
+
+  subgraph F1B["FASE 1B: ORCHESTRATOR (Helium High) — Skeletal Foundation + Shift-Left Gates"]
+    B1["Bangun raw skeletal foundation saja<br/>(interface, type, stub, test scaffolding)<br/>Tanpa business logic A1/A2"]
+    B2["Git commit baseline SHA<br/>Materialisasi artefak di .duo-loop/TASK-ID/"]
+    B3["SHIFT-LEFT GATE: init + --baseline-cmd<br/>+ Hybrid Workload Guard + Cross-Lane Stub Scan<br/>+ SHA-256 Seal + Root .lock"]
+    B4["SHIFT-LEFT GATE: plan-check / --strict-plan<br/>Tolak placeholder, cek AC &amp; file ownership"]
+    B5["Buka Monitor Read-Only<br/>(opencode-duo_monitor v2.5.0)"]
+    B1 --> B2 --> B3 --> B4 --> B5
+  end
+
+  D0 -- "Ya" --> P1
+  P2 -- "exit_plan_mode" --> B1
+
+  subgraph F2["FASE 2: Restricted Parallel Swarm (1 Iterasi, Root .lock + Per-Agent .lock)"]
+    direction TB
+    PRE["SHIFT-LEFT Pre-Run Gate<br/>(strict_plan / --require-plan-check)<br/>+ Siapkan isolated worktree &amp; OS chmod 0o444<br/>+ Auto-link node_modules"]
+
+    subgraph L1["AGENT 01 — DeepSeek Primary (Worktree/Branch/Lock A1)"]
+      direction TB
+      A1B["Dynamic Sub-Batch Plan (auto / halves / explicit)<br/>1 file=1 | 2..6=2 batch seimbang | 7+=ceil(n/3)<br/>(Bukan rework/replan/iterasi baru)"]
+      A1R["Jalankan Batch k/N<br/>(same worktree + same --session + batch-progress.md)"]
+      A1G{"Audit Ownership &amp;<br/>Frozen Files"}
+      A1SL{"SHIFT-LEFT Post-Batch:<br/>node --check / JSON +<br/>Cross-Lane Import +<br/>batch self_test_cmd"}
+      A1OP{"Error Operasional?<br/>(429/5xx/net/ctx/timeout/stall/404)"}
+      A1FB["Retry 1x (atau 0x utk TIMEOUT/STALL/404)<br/>Checkpoint recovery.md + model-switch.log<br/>Atomic reserve dari Shared 9-Model Queue"]
+      A1N{"Masih ada Batch<br/>berikutnya?"}
+      A1RD["Lane A1 READY<br/>(+ lane self_test_cmd &amp; peer-context)"]
+      A1B --> A1R --> A1G
+      A1G -- "OK" --> A1OP
+      A1OP -- "Ya" --> A1FB --> A1R
+      A1OP -- "Tidak (Exit 0)" --> A1SL
+      A1SL -- "PASS" --> A1N
+      A1N -- "Ya (lanjut Batch k+1)" --> A1R
+      A1N -- "Tidak (semua DONE)" --> A1RD
+    end
+
+    subgraph L2["AGENT 02 — MiMo Primary (Worktree/Branch/Lock A2)"]
+      direction TB
+      A2B["Dynamic Sub-Batch Plan (auto / halves / explicit)<br/>1 file=1 | 2..6=2 batch seimbang | 7+=ceil(n/3)<br/>(Bukan rework/replan/iterasi baru)"]
+      A2R["Jalankan Batch k/N<br/>(same worktree + same --session + batch-progress.md)"]
+      A2G{"Audit Ownership &amp;<br/>Frozen Files"}
+      A2SL{"SHIFT-LEFT Post-Batch:<br/>node --check / JSON +<br/>Cross-Lane Import +<br/>batch self_test_cmd"}
+      A2OP{"Error Operasional?<br/>(429/5xx/net/ctx/timeout/stall/404)"}
+      A2FB["Retry 1x (atau 0x utk TIMEOUT/STALL/404)<br/>Checkpoint recovery.md + model-switch.log<br/>Atomic reserve dari Shared 9-Model Queue"]
+      A2N{"Masih ada Batch<br/>berikutnya?"}
+      A2RD["Lane A2 READY<br/>(+ lane self_test_cmd &amp; peer-context)"]
+      A2B --> A2R --> A2G
+      A2G -- "OK" --> A2OP
+      A2OP -- "Ya" --> A2FB --> A2R
+      A2OP -- "Tidak (Exit 0)" --> A2SL
+      A2SL -- "PASS" --> A2N
+      A2N -- "Ya (lanjut Batch k+1)" --> A2R
+      A2N -- "Tidak (semua DONE)" --> A2RD
+    end
+
+    STOP_V["STOP (exit 3)<br/>SCOPE / OWNERSHIP VIOLATION<br/>(Tanpa fallback &amp; blokir integrasi)"]
+    STOP_Q["STOP (exit 1, NO model fallback)<br/>SYNTAX_ERROR / CROSS_LANE_IMPORT / SELF_TEST_FAILED"]
+    STOP_E["STOP_ESCALATION (exit 43)<br/>Queue habis / Global Auth Fail<br/>(Tanya user, tak ambil alih diam-diam)"]
+
+    A1G -- "Pelanggaran" --> STOP_V
+    A2G -- "Pelanggaran" --> STOP_V
+    A1SL -- "FAIL" --> STOP_Q
+    A2SL -- "FAIL" --> STOP_Q
+
+    CG{"Completion Gate:<br/>Both READY?"}
+    IG["Integration Gate (integration.lock)<br/>Audit ulang, Auto-clean patch lama (SHA),<br/>git apply --check (no silent overwrite),<br/>Cross-lane backstop, Integration tests"]
+    IGOK{"Integration<br/>PASS?"}
+    IGFAIL["STOP (exit 1/6, NO fallback)<br/>ESCALATE_TO_DECISION_3B"]
+
+    PRE --> A1B
+    PRE --> A2B
+    A1RD --> CG
+    A2RD --> CG
+    CG -- "Ya" --> IG --> IGOK
+    IGOK -- "Tidak" --> IGFAIL
+  end
+
+  B5 --> PRE
+
+  subgraph F3A["FASE 3A: Helium XHigh (Subagent Auditor — Read-Only)"]
+    AU1["git diff baseline &amp; audit integrasi<br/>opencode_runner.mjs verify (test.log)<br/>Bug hunt faktual (F-xx + file:baris + bukti)<br/>Simpan findings.md &amp; audit-report.md"]
+  end
+
+  IGOK -- "Ya" --> AU1
+
+  subgraph F3B["FASE 3B: ORCHESTRATOR (Neon High) — Evaluator (Sesi &amp; Plan Mode Sama dgn 1A)"]
+    EV{"Keputusan<br/>Neon High"}
+    PASS["PASS: Gate deterministik<br/>(verify PASS, 0 findings, 0 violations,<br/>audit-report.md valid) → Diff → Human Approval"]
+    RW{"Rework ke-?<br/>(max_rework = 3)"}
+    RWDO["REWORK: Bukti F-xx wajib valid<br/>(cooldown primary / --keep-active-model)<br/>Target hanya agent terdampak (--agents)"]
+    RWSTOP["STOP (exit 2: MAX_REWORK_REACHED)<br/>Eskalasi langsung ke User"]
+    L2D["L2: Revisi fondasi/ownership<br/>Baseline SHA baru (--update-baseline)"]
+    REJ["REJECT: STOP total &amp; eskalasi ke User"]
+
+    EV -- "PASS" --> PASS
+    EV -- "REWORK" --> RW
+    RW -- "&lt;= 3" --> RWDO
+    RW -- "&gt; 3" --> RWSTOP
+    EV -- "L2" --> L2D
+    EV -- "REJECT" --> REJ
+  end
+
+  AU1 -- "enter_plan_mode (WAJIB)" --> EV
+  IGFAIL -- "enter_plan_mode" --> EV
+  RWDO -- "exit_plan_mode" --> PRE
+  L2D -- "exit_plan_mode" --> B1

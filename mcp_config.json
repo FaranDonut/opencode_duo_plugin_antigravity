@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "monitor": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/monitor/server.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    },
+    "context-enricher": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/context-enricher/server.mjs"
+      ]
+    }
+  }
+}

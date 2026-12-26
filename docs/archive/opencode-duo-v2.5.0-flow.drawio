@@ -1,0 +1,207 @@
+<mxfile host="app.diagrams.net" modified="2026-12-24T00:45:00.000Z" agent="Antigravity" version="24.7.17" type="device">
+  <diagram id="opencode-duo-v25" name="OpenCode Duo v2.5.0 Shift-Left Swarm">
+    <mxGraphModel dx="1480" dy="1850" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1600" pageHeight="2100" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- Title Banner -->
+        <mxCell id="title" value="OpenCode Duo v2.5.0 — Shift-Left × Dynamic Sub-Batch Pacing × Restricted Parallel Swarm × agy-fast" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0f172a;strokeColor=#334155;fontColor=#f8fafc;fontSize=18;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="20" width="1480" height="56" as="geometry" />
+        </mxCell>
+
+        <!-- STEP 0 -->
+        <mxCell id="g_s0" value="STEP 0: PREFLIGHT (doctor + agy-fast decoupled)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="100" width="1480" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="n_start" value="Invoke /opencode-duo&#xa;(auto-co-activate /agy-fast)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#2563eb;fontStyle=1;fontSize=12;" vertex="1" parent="g_s0">
+          <mxGeometry x="40" y="50" width="240" height="65" as="geometry" />
+        </mxCell>
+        <mxCell id="n_doc" value="opencode_runner.mjs doctor&#xa;Git · CLI · Auth · agy-fast&#xa;DeepSeek + MiMo · 9-Model Queue" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e0f2fe;strokeColor=#0284c7;fontSize=11;" vertex="1" parent="g_s0">
+          <mxGeometry x="350" y="50" width="300" height="65" as="geometry" />
+        </mxCell>
+        <mxCell id="d_doc" value="primaries_ready &amp;&#xa;dual_lane_ready?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=11;" vertex="1" parent="g_s0">
+          <mxGeometry x="720" y="42" width="190" height="82" as="geometry" />
+        </mxCell>
+        <mxCell id="n_doc_stop" value="STOP (exit 127)&#xa;Tolak single-agent fallback&#xa;Laporkan ke pengguna" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=11;" vertex="1" parent="g_s0">
+          <mxGeometry x="1030" y="50" width="250" height="65" as="geometry" />
+        </mxCell>
+        <mxCell id="e1" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#334155;" edge="1" parent="g_s0" source="n_start" target="n_doc"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#334155;" edge="1" parent="g_s0" source="n_doc" target="d_doc"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e3" value="Tidak" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;fontColor=#dc2626;fontStyle=1;" edge="1" parent="g_s0" source="d_doc" target="n_doc_stop"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- FASE 1A -->
+        <mxCell id="g_f1a" value="FASE 1A: ORCHESTRATOR (NEON HIGH) — MATURE PLANNER (Plan Mode, Read-Only via agy-fast)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#eff6ff;strokeColor=#3b82f6;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="265" width="720" height="165" as="geometry" />
+        </mxCell>
+        <mxCell id="n_p1" value="Codebase Discovery &amp; Architecture&#xa;(batch_search · quick_outline · read_file)&#xa;Risiko, edge cases &amp; data flow" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#2563eb;fontSize=11;" vertex="1" parent="g_f1a">
+          <mxGeometry x="30" y="55" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n_p2" value="Blueprint 2 Workstream Seimbang:&#xa;spec.md · ownership.json (exact paths)&#xa;interfaces.md · handoff A1/A2 · frozen_files" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#1d4ed8;fontStyle=1;fontSize=11;" vertex="1" parent="g_f1a">
+          <mxGeometry x="380" y="55" width="310" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="e_p12" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#2563eb;" edge="1" parent="g_f1a" source="n_p1" target="n_p2"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- FASE 1B (Shift-Left Init) -->
+        <mxCell id="g_f1b" value="FASE 1B: ORCHESTRATOR (HELIUM HIGH) — SKELETAL FOUNDATION + SHIFT-LEFT INIT GATES" style="swimlane;whiteSpace=wrap;html=1;fillColor=#ecfdf5;strokeColor=#10b981;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="820" y="265" width="720" height="165" as="geometry" />
+        </mxCell>
+        <mxCell id="n_b1" value="Raw Skeletal Foundation saja&#xa;(interface, type, stub, test scaffolding)&#xa;NO business logic A1/A2" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#059669;fontSize=11;" vertex="1" parent="g_f1b">
+          <mxGeometry x="25" y="55" width="210" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n_b2" value="SHIFT-LEFT: init&#xa;--baseline-cmd · --strict-plan&#xa;Workload Guard · Stub Cross-Lane&#xa;SHA-256 Seal · Root .lock" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d1fae5;strokeColor=#047857;fontStyle=1;fontSize=11;" vertex="1" parent="g_f1b">
+          <mxGeometry x="260" y="55" width="235" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n_b3" value="plan-check PASS &amp;&#xa;Buka Monitor Read-Only&#xa;(opencode-duo_monitor v2.5.0)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#a7f3d0;strokeColor=#047857;fontStyle=1;fontSize=11;" vertex="1" parent="g_f1b">
+          <mxGeometry x="520" y="55" width="180" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="e_b12" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#059669;" edge="1" parent="g_f1b" source="n_b1" target="n_b2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_b23" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#059669;" edge="1" parent="g_f1b" source="n_b2" target="n_b3"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- Arrows S0 -> F1A -> F1B -->
+        <mxCell id="e_s0_f1a" value="Ya" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;fontColor=#16a34a;fontStyle=1;" edge="1" parent="1" source="d_doc" target="g_f1a"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_f1a_f1b" value="exit_plan_mode" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#1d4ed8;fontStyle=1;" edge="1" parent="1" source="n_p2" target="n_b1"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- FASE 2 -->
+        <mxCell id="g_f2" value="FASE 2: RESTRICTED PARALLEL SWARM (1 Iterasi · Root .lock + Per-Agent .lock · Dynamic Sub-Batch Pacing)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#f8fafc;strokeColor=#475569;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="460" width="1480" height="840" as="geometry" />
+        </mxCell>
+
+        <mxCell id="n_pre" value="SHIFT-LEFT Pre-Run Gate (strict_plan / --require-plan-check)&#xa;Siapkan Isolated Worktrees + Branch dari Baseline SHA yang sama · OS chmod 0o444 · Auto-link node_modules" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontStyle=1;fontSize=12;" vertex="1" parent="g_f2">
+          <mxGeometry x="290" y="45" width="900" height="60" as="geometry" />
+        </mxCell>
+
+        <!-- LANE 1 -->
+        <mxCell id="g_l1" value="AGENT 01 — DeepSeek Primary (Worktree/Branch/Lock A1)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#eef2ff;strokeColor=#4f46e5;fontStyle=1;fontSize=12;startSize=28;rounded=1;" vertex="1" parent="g_f2">
+          <mxGeometry x="30" y="130" width="600" height="475" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_bp" value="Dynamic Sub-Batch Plan (NO hardcode)&#xa;1 file=1 · 2..6=2 halves · 7+=ceil(n/3)&#xa;(1 Paket — BUKAN rework / replan / iterasi)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e0e7ff;strokeColor=#4338ca;fontSize=11;fontStyle=1;" vertex="1" parent="g_l1">
+          <mxGeometry x="30" y="45" width="320" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_run" value="Jalankan Batch k/N&#xa;(worktree + --session + batch-progress.md)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#4f46e5;fontSize=11;" vertex="1" parent="g_l1">
+          <mxGeometry x="30" y="130" width="320" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_own" value="Ownership &amp;&#xa;Frozen OK?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=11;" vertex="1" parent="g_l1">
+          <mxGeometry x="95" y="210" width="190" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_fb" value="Retry 1x (0x utk TIMEOUT/STALL/404)&#xa;recovery.md + model-switch.log&#xa;Atomic Shared 9-Model Queue&#xa;(same lane, worktree, ownership)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#ea580c;fontSize=10.5;fontStyle=1;" vertex="1" parent="g_l1">
+          <mxGeometry x="375" y="128" width="205" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_sl" value="SHIFT-LEFT Post-Batch Gate:&#xa;node --check/JSON · Cross-Lane Import&#xa;batch self_test_cmd (NO fallback)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d1fae5;strokeColor=#047857;fontSize=11;fontStyle=1;" vertex="1" parent="g_l1">
+          <mxGeometry x="30" y="305" width="320" height="65" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_rdy" value="A1 READY&#xa;(+ lane self_test_cmd &amp; peer-context)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#bbf7d0;strokeColor=#16a34a;fontStyle=1;fontSize=11;" vertex="1" parent="g_l1">
+          <mxGeometry x="30" y="395" width="320" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_loop" value="Batch k+1&#xa;(sesi sama)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#c7d2fe;strokeColor=#4338ca;fontSize=10.5;fontStyle=1;" vertex="1" parent="g_l1">
+          <mxGeometry x="405" y="310" width="150" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="e_a1_1" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;" edge="1" parent="g_l1" source="a1_bp" target="a1_run"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a1_2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;" edge="1" parent="g_l1" source="a1_run" target="a1_own"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a1_3" value="OK (exit 0)" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;" edge="1" parent="g_l1" source="a1_own" target="a1_sl"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a1_fb1" value="Err Op" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#ea580c;fontColor=#ea580c;" edge="1" parent="g_l1" source="a1_own" target="a1_fb"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a1_fb2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#ea580c;" edge="1" parent="g_l1" source="a1_fb" target="a1_run"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a1_l1" value="Masih ada" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;" edge="1" parent="g_l1" source="a1_sl" target="a1_loop"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a1_l2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;" edge="1" parent="g_l1" source="a1_loop" target="a1_run"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="590" y="337" /><mxPoint x="590" y="108" /><mxPoint x="360" y="108" /><mxPoint x="360" y="145" /></Array></mxGeometry></mxCell>
+        <mxCell id="e_a1_r" value="PASS &amp; selesai" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;fontStyle=1;" edge="1" parent="g_l1" source="a1_sl" target="a1_rdy"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- STOP / Guard Column -->
+        <mxCell id="n_stops" value="HARD STOPS&#xa;─────────────────&#xa;• exit 3: SCOPE / OWNERSHIP&#xa;  (no fallback, blokir integrasi)&#xa;&#xa;• exit 1: SYNTAX_ERROR /&#xa;  CROSS_LANE_IMPORT /&#xa;  SELF_TEST_FAILED (no fallback)&#xa;&#xa;• exit 43: STOP_ESCALATION&#xa;  (Queue habis / Global Auth Fail&#xa;  → tanya user, no takeover)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontColor=#7f1d1d;fontSize=10.5;align=left;spacingLeft=10;fontStyle=1;" vertex="1" parent="g_f2">
+          <mxGeometry x="645" y="260" width="190" height="225" as="geometry" />
+        </mxCell>
+
+        <!-- LANE 2 -->
+        <mxCell id="g_l2" value="AGENT 02 — MiMo Primary (Worktree/Branch/Lock A2)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#f0fdfa;strokeColor=#0d9488;fontStyle=1;fontSize=12;startSize=28;rounded=1;" vertex="1" parent="g_f2">
+          <mxGeometry x="850" y="130" width="600" height="475" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_bp" value="Dynamic Sub-Batch Plan (NO hardcode)&#xa;1 file=1 · 2..6=2 halves · 7+=ceil(n/3)&#xa;(1 Paket — BUKAN rework / replan / iterasi)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ccfbf1;strokeColor=#0f766e;fontSize=11;fontStyle=1;" vertex="1" parent="g_l2">
+          <mxGeometry x="250" y="45" width="320" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_run" value="Jalankan Batch k/N&#xa;(worktree + --session + batch-progress.md)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#0d9488;fontSize=11;" vertex="1" parent="g_l2">
+          <mxGeometry x="250" y="130" width="320" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_own" value="Ownership &amp;&#xa;Frozen OK?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=11;" vertex="1" parent="g_l2">
+          <mxGeometry x="315" y="210" width="190" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_fb" value="Retry 1x (0x utk TIMEOUT/STALL/404)&#xa;recovery.md + model-switch.log&#xa;Atomic Shared 9-Model Queue&#xa;(same lane, worktree, ownership)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#ea580c;fontSize=10.5;fontStyle=1;" vertex="1" parent="g_l2">
+          <mxGeometry x="20" y="128" width="205" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_sl" value="SHIFT-LEFT Post-Batch Gate:&#xa;node --check/JSON · Cross-Lane Import&#xa;batch self_test_cmd (NO fallback)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d1fae5;strokeColor=#047857;fontSize=11;fontStyle=1;" vertex="1" parent="g_l2">
+          <mxGeometry x="250" y="305" width="320" height="65" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_rdy" value="A2 READY&#xa;(+ lane self_test_cmd &amp; peer-context)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#bbf7d0;strokeColor=#16a34a;fontStyle=1;fontSize=11;" vertex="1" parent="g_l2">
+          <mxGeometry x="250" y="395" width="320" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_loop" value="Batch k+1&#xa;(sesi sama)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#99f6e4;strokeColor=#0f766e;fontSize=10.5;fontStyle=1;" vertex="1" parent="g_l2">
+          <mxGeometry x="45" y="310" width="150" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="e_a2_1" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0f766e;" edge="1" parent="g_l2" source="a2_bp" target="a2_run"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a2_2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0f766e;" edge="1" parent="g_l2" source="a2_run" target="a2_own"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a2_3" value="OK (exit 0)" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;" edge="1" parent="g_l2" source="a2_own" target="a2_sl"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a2_fb1" value="Err Op" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#ea580c;fontColor=#ea580c;" edge="1" parent="g_l2" source="a2_own" target="a2_fb"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a2_fb2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#ea580c;" edge="1" parent="g_l2" source="a2_fb" target="a2_run"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a2_l1" value="Masih ada" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0f766e;" edge="1" parent="g_l2" source="a2_sl" target="a2_loop"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a2_l2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0f766e;" edge="1" parent="g_l2" source="a2_loop" target="a2_run"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="10" y="337" /><mxPoint x="10" y="108" /><mxPoint x="240" y="108" /><mxPoint x="240" y="145" /></Array></mxGeometry></mxCell>
+        <mxCell id="e_a2_r" value="PASS &amp; selesai" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;fontStyle=1;" edge="1" parent="g_l2" source="a2_sl" target="a2_rdy"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- Completion Gate & Integration Gate -->
+        <mxCell id="d_cg" value="Completion Gate:&#xa;Both READY?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=12;" vertex="1" parent="g_f2">
+          <mxGeometry x="640" y="625" width="200" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="n_ig" value="INTEGRATION GATE (integration.lock)&#xa;Audit ulang · Auto-clean prior patch (SHA-256) · git apply --check (no silent overwrite)&#xa;Cross-Lane Backstop · Integration Tests &amp; Build" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e0f2fe;strokeColor=#0284c7;fontStyle=1;fontSize=11.5;" vertex="1" parent="g_f2">
+          <mxGeometry x="360" y="725" width="760" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n_ig_fail" value="exit 1/6 (NO fallback)&#xa;ESCALATE_TO_DECISION_3B" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=11;" vertex="1" parent="g_f2">
+          <mxGeometry x="1200" y="735" width="230" height="60" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_pre_l1" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;" edge="1" parent="g_f2" source="n_pre" target="g_l1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_pre_l2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;" edge="1" parent="g_f2" source="n_pre" target="g_l2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_rdy1_cg" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;" edge="1" parent="g_f2" source="a1_rdy" target="d_cg"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_rdy2_cg" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;" edge="1" parent="g_f2" source="a2_rdy" target="d_cg"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_cg_ig" value="Ya" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0284c7;fontStyle=1;" edge="1" parent="g_f2" source="d_cg" target="n_ig"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ig_f" value="FAIL" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;fontStyle=1;" edge="1" parent="g_f2" source="n_ig" target="n_ig_fail"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <mxCell id="e_f1b_f2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#047857;" edge="1" parent="1" source="n_b3" target="n_pre"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- FASE 3A -->
+        <mxCell id="g_f3a" value="FASE 3A: HELIUM XHIGH — SUBAGENT AUDITOR (READ-ONLY)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#fdf4ff;strokeColor=#a21caf;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="1335" width="1480" height="125" as="geometry" />
+        </mxCell>
+        <mxCell id="n_aud" value="Audit git diff &amp; integrated result · opencode_runner.mjs verify (test.log)&#xa;Bug hunting faktual (F-xx + file:baris + bukti/reproduksi nyata) · Simpan findings.md &amp; audit-report.md&#xa;(Dilarang mengedit source code — WAJIB enter_plan_mode ke Neon High)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fae8ff;strokeColor=#86198f;fontStyle=1;fontSize=12;" vertex="1" parent="g_f3a">
+          <mxGeometry x="240" y="42" width="1000" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="e_ig_aud" value="Integration PASS" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0284c7;fontStyle=1;" edge="1" parent="1" source="n_ig" target="n_aud"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <!-- FASE 3B -->
+        <mxCell id="g_f3b" value="FASE 3B: ORCHESTRATOR (NEON HIGH) — EVALUATOR &amp; DECISION MAKER (Sesi &amp; Plan Mode Sama dgn Fase 1A)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#eff6ff;strokeColor=#1d4ed8;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="1495" width="1480" height="310" as="geometry" />
+        </mxCell>
+        <mxCell id="d_ev" value="Keputusan&#xa;Neon High" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=13;" vertex="1" parent="g_f3b">
+          <mxGeometry x="640" y="42" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n_pass" value="PASS&#xa;verify PASS · 0 findings · 0 violations&#xa;audit-report.md valid&#xa;→ Diff → HUMAN APPROVAL (SELESAI)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#bbf7d0;strokeColor=#15803d;fontStyle=1;fontSize=11;" vertex="1" parent="g_f3b">
+          <mxGeometry x="40" y="165" width="320" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="n_rw" value="REWORK (maks 3x)&#xa;Wajib bukti F-xx (findings.md)&#xa;Primary cooldown / --keep-active-model&#xa;Target agent terdampak (--agents)&#xa;(rework ke-4 → exit 2 STOP &amp; eskalasi user)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontStyle=1;fontSize=11;" vertex="1" parent="g_f3b">
+          <mxGeometry x="410" y="165" width="330" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="n_l2" value="L2 REPLAN&#xa;Revisi fondasi / ownership eksplisit&#xa;Commit baseline SHA baru&#xa;(--update-baseline) → ulang Swarm" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e0e7ff;strokeColor=#4338ca;fontStyle=1;fontSize=11;" vertex="1" parent="g_f3b">
+          <mxGeometry x="790" y="165" width="320" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="n_rej" value="REJECT&#xa;STOP total &amp; eskalasi ke pengguna&#xa;Tidak ada pengambilalihan diam-diam" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=11;" vertex="1" parent="g_f3b">
+          <mxGeometry x="1160" y="165" width="280" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="e_ev1" value="PASS" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#15803d;fontStyle=1;" edge="1" parent="g_f3b" source="d_ev" target="n_pass"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ev2" value="REWORK" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;fontStyle=1;" edge="1" parent="g_f3b" source="d_ev" target="n_rw"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ev3" value="L2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;fontStyle=1;" edge="1" parent="g_f3b" source="d_ev" target="n_l2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ev4" value="REJECT" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;fontStyle=1;" edge="1" parent="g_f3b" source="d_ev" target="n_rej"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <mxCell id="e_aud_ev" value="enter_plan_mode (WAJIB)" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#86198f;fontStyle=1;" edge="1" parent="1" source="n_aud" target="d_ev"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_igfail_ev" value="enter_plan_mode" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;dashed=1;" edge="1" parent="1" source="n_ig_fail" target="d_ev"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="1570" y="1225" /><mxPoint x="1570" y="1577" /></Array></mxGeometry></mxCell>
+        <mxCell id="e_rw_back" value="REWORK → Fase 2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;dashed=1;" edge="1" parent="1" source="n_rw" target="n_pre"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="575" y="1855" /><mxPoint x="25" y="1855" /><mxPoint x="25" y="535" /></Array></mxGeometry></mxCell>
+        <mxCell id="e_l2_back" value="L2 → Fase 1B" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;dashed=1;" edge="1" parent="1" source="n_l2" target="n_b1"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="950" y="1880" /><mxPoint x="1585" y="1880" /><mxPoint x="1585" y="360" /></Array></mxGeometry></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

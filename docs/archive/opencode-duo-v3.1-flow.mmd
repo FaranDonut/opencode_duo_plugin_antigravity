@@ -1,0 +1,99 @@
+flowchart TD
+  %% OpenCode Duo v3.1.0 — ASD-STE100 English (Shift-Left + Dynamic Sub-Batch Pacing + Hardened Swarm + Ollama qwen3:4b-instruct MCP Enricher)
+
+  subgraph S0["0. PREFLIGHT [runner]"]
+    D0["doctor: Git, CLI, auth, agy-fast,<br/>DeepSeek, MiMo, 9-model queue,<br/>Ollama (qwen3:4b-instruct), MCP"]
+    D0OK{"All ready?"}
+    D0FAIL["exit 127 — ask user:<br/>retry | cancel"]
+    D0 --> D0OK
+    D0OK -- "No" --> D0FAIL
+  end
+
+  subgraph SMCP["MCP [qwen3:4b-instruct — local]"]
+    M1["enrich_task_context(entry_files, doc_files)<br/>chunked stream · JSON schema · progress (retry 1x)<br/>→ CONTEXT_BRIEFING (unload before Phase 2)"]
+    M1OK{"Succeeded?"}
+    M1FAIL["exit 128 — ask user:<br/>retry | cancel"]
+    M1 --> M1OK
+    M1OK -- "No" --> M1FAIL
+  end
+
+  D0OK -- "Yes" --> M1
+
+  subgraph S1A["1A. PLAN [ORCHESTRATOR: Neon High, Plan Mode, read-only]"]
+    P1["Enrich w/ CONTEXT_BRIEFING (mandatory Ollama)<br/>Read all relevant source files (skip noise dirs)<br/>Write verified spec.md, ownership.json (dual|single),<br/>interfaces.md, handoffs, frozen_files"]
+    PA{"User approval<br/>(plan + cost)"}
+    PSTOP["STOP"]
+    P1 --> PA
+    PA -- "revise" --> P1
+    PA -- "cancel" --> PSTOP
+  end
+
+  M1OK -- "Yes" --> P1
+
+  subgraph S1B["1B. FOUNDATION + SHIFT-LEFT INIT [ORCHESTRATOR: Helium High]"]
+    B1["Skeleton, stubs, test scaffolding → commit BASE_SHA<br/>SHIFT-LEFT: init --baseline-cmd · --strict-plan · Workload Guard<br/>SHA-256 seal · approve-plan · plan-check PASS → open Monitor"]
+  end
+
+  PA -- "approve (exit_plan_mode)" --> B1
+
+  subgraph S2["2. SWARM [runner; A1=DeepSeek || A2=MiMo; separate worktrees, branches, locks]"]
+    PRE["SHIFT-LEFT Pre-Run Gate (--require-plan-check / strict_plan,<br/>plan_approval, swarm_runs <= 7, budget, ownership SHA-256, link node_modules)"]
+    subgraph L1["A1 (DeepSeek)"]
+      A1B["Batch k/N: implement (dynamic sub-batch pacing, 1 iter-XX) → ownership/frozen check<br/>timeout|stall|404 → save patch, RESET checkpoint, recovery.md, switch model<br/>SHIFT-LEFT Post-Batch (node --check/JSON · Cross-Lane · batch test) FAIL → repair (<=3) → commit checkpoint"]
+      A1ST["self_test_cmd (repair <=3) → READY + peer-context"]
+      A1B --> A1ST
+    end
+    subgraph L2["A2 (MiMo)"]
+      A2B["Batch k/N: implement (dynamic sub-batch pacing, 1 iter-XX) → ownership/frozen check<br/>timeout|stall|404 → save patch, RESET checkpoint, recovery.md, switch model<br/>SHIFT-LEFT Post-Batch (node --check/JSON · Cross-Lane · batch test) FAIL → repair (<=3) → commit checkpoint"]
+      A2ST["self_test_cmd (repair <=3) → READY + peer-context"]
+      A2B --> A2ST
+    end
+    STOPS["HARD STOPS: ownership/frozen → exit 3<br/>queue empty / model_switch=3 → exit 43<br/>repair limit reached → STOP lane exit 1"]
+    CG{"A1.READY && A2.READY?"}
+    CGSTOP["STOP without integration<br/>report to user"]
+    PRE --> A1B
+    PRE --> A2B
+    A1ST --> CG
+    A2ST --> CG
+    CG -- "No" --> CGSTOP
+  end
+
+  B1 --> PRE
+
+  subgraph SINT["INTEGRATION [runner, integration.lock]"]
+    IG["Check ownership, SHA-256 auto-clean, git apply --check,<br/>SHIFT-LEFT cross-lane backstop, test + build"]
+    IGOK{"PASS?"}
+    IGFAIL["exit 1/6 → enter_plan_mode → 3B"]
+    IG --> IGOK
+    IGOK -- "No" --> IGFAIL
+  end
+
+  CG -- "Yes" --> IG
+
+  subgraph S3A["3A. AUDIT [Helium XHigh, read-only subagent]"]
+    AU["verify (test.log), git diff, bug hunt (F-xx + file:line + evidence)<br/>write findings.md & audit-report.md → audit-check"]
+    AUOK{"Valid?"}
+    AURET["+1 audit round<br/>(still invalid → REJECT)"]
+    AU --> AUOK
+    AUOK -- "No" --> AURET
+  end
+
+  IGOK -- "Yes" --> AU
+
+  subgraph S3B["3B. DECIDE [ORCHESTRATOR: Neon High — same session & Plan Mode as 1A]"]
+    EV{"Decision"}
+    PASS["PASS (verify PASS, 0 violations,<br/>0 critical/major) → diff → Human Approval"]
+    RW["REWORK (rework <= 3/task, no reset)<br/>--agents <lane> --keep-active-model"]
+    RP["REPLAN (replan <= 3/task, no reset)<br/>MCP → 1A → approval → 1B (--update-baseline) → 2"]
+    REJ["REJECT (unfixable / cap reached)<br/>STOP, escalate to user"]
+    EV -- "PASS" --> PASS
+    EV -- "REWORK" --> RW
+    EV -- "REPLAN" --> RP
+    EV -- "REJECT" --> REJ
+  end
+
+  AUOK -- "Yes (enter_plan_mode)" --> EV
+  IGFAIL --> EV
+  AURET -- "still invalid" --> REJ
+  RW --> PRE
+  RP --> M1

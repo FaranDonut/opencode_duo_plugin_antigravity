@@ -1,0 +1,154 @@
+<mxfile host="app.diagrams.net" modified="2026-12-25T15:40:00.000Z" agent="Antigravity" version="24.7.17" type="device">
+  <diagram id="opencode-duo-v35" name="OpenCode Duo v3.5.0">
+    <mxGraphModel dx="1480" dy="1900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1620" pageHeight="2150" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="OpenCode Duo v3.5.0 — Hardened Swarm × Shift-Left × Dynamic Sub-Batch Pacing × Orchestrator (Neon+Helium) × qwen3:4b-instruct MCP" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0f172a;strokeColor=#334155;fontColor=#f8fafc;fontSize=16;fontStyle=1;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="20" width="1500" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="n_lim" value="LIMITS: repair=3/batch&amp;lane · model_switch=3/batch · rework=3 (per task, no reset) · replan=3 (per task, no reset) · swarm_runs&lt;=7 · budget cap→exit 2 | RULES: no silent takeover · ownership/frozen→exit 3 · atomic locks" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontColor=#78350f;fontSize=11;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="88" width="1500" height="38" as="geometry" />
+        </mxCell>
+        <mxCell id="g_s0" value="0. PREFLIGHT [runner] &amp; MCP [qwen3:4b-instruct — local loopback default]" style="swimlane;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="142" width="1500" height="146" as="geometry" />
+        </mxCell>
+        <mxCell id="n_doc" value="doctor: Git (isGitRepo) · CLI · auth_ok · models_ok&#xa;agy-fast · DeepSeek · MiMo · 9-model queue&#xa;Ollama (qwen3:4b-instruct) · MCP" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e0f2fe;strokeColor=#0284c7;fontSize=11;" vertex="1" parent="g_s0">
+          <mxGeometry x="30" y="48" width="310" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="n_doc_stop" value="exit 127&#xa;Ask user: retry | cancel" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=11;" vertex="1" parent="g_s0">
+          <mxGeometry x="380" y="56" width="210" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="n_mcp" value="MCP enrich_task_context (qwen3:4b-instruct, Q4_K_M)&#xa;15 KB chunks · 4-field JSON · num_ctx=6144 · keep_alive=10m&#xa;block secrets · done=true EOF · chunk retry 1x · unload pre-Phase 2" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ede9fe;strokeColor=#7c3aed;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_s0">
+          <mxGeometry x="650" y="48" width="430" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="n_mcp_stop" value="exit 128 (ENRICHER_FAILED)&#xa;Ask user: retry | cancel" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=11;" vertex="1" parent="g_s0">
+          <mxGeometry x="1150" y="56" width="260" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="g_f1a" value="1A. PLAN [ORCHESTRATOR: Neon High, Plan Mode, read-only]" style="swimlane;whiteSpace=wrap;html=1;fillColor=#eff6ff;strokeColor=#3b82f6;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="310" width="730" height="162" as="geometry" />
+        </mxCell>
+        <mxCell id="n_p1" value="Read all relevant source files step by step&#xa;(skip noise dirs; CONTEXT_BRIEFING enriches only)&#xa;Draft/design spec.md · ownership.json (full-swarm | core-first | single)&#xa;interfaces.md · handoffs · frozen_files (no repo writes)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#1d4ed8;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f1a">
+          <mxGeometry x="25" y="50" width="350" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="d_app" value="User approval&#xa;(plan + cost)?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=11;" vertex="1" parent="g_f1a">
+          <mxGeometry x="420" y="49" width="180" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="n_pstop" value="cancel → STOP" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f1a">
+          <mxGeometry x="620" y="68" width="90" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="g_f1b" value="1B. FOUNDATION + SHIFT-LEFT INIT [ORCHESTRATOR: Helium High]" style="swimlane;whiteSpace=wrap;html=1;fillColor=#ecfdf5;strokeColor=#10b981;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="830" y="310" width="730" height="162" as="geometry" />
+        </mxCell>
+        <mxCell id="n_b1" value="Write skeleton (or &lt;=60% core-first + stubs),&#xa;spec/ownership/interfaces/handoffs&#xa;commit BASE_SHA" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#059669;fontSize=10.5;" vertex="1" parent="g_f1b">
+          <mxGeometry x="20" y="50" width="225" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="n_b2" value="init --baseline-cmd · --strict-plan&#xa;--require-plan-approval · Workload Guard&#xa;SHA-256 (core + self_test_cmd) · approve-plan · plan-check" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d1fae5;strokeColor=#047857;fontStyle=1;fontSize=10;" vertex="1" parent="g_f1b">
+          <mxGeometry x="265" y="50" width="275" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="n_b3" value="Open Read-Only Monitor&#xa;(opencode-duo_monitor v3.5.0)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#a7f3d0;strokeColor=#047857;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f1b">
+          <mxGeometry x="560" y="50" width="150" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="g_f2" value="2. SWARM [runner; A1=DeepSeek || A2=MiMo; separate worktrees, branches, atomic locks] &amp; INTEGRATION" style="swimlane;whiteSpace=wrap;html=1;fillColor=#f8fafc;strokeColor=#475569;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="496" width="1500" height="660" as="geometry" />
+        </mxCell>
+        <mxCell id="n_pre" value="Pre-run gate: atomic .lock pre-read · --require-plan-check / strict_plan · plan_approval · swarm_runs &lt;= 7 · budget · ownership SHA-256 · unload Ollama · link node_modules" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f2">
+          <mxGeometry x="150" y="46" width="1200" height="52" as="geometry" />
+        </mxCell>
+        <mxCell id="g_l1" value="A1 — DeepSeek (worktree/branch/lock A1)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#eef2ff;strokeColor=#4f46e5;fontStyle=1;fontSize=12;startSize=28;rounded=1;" vertex="1" parent="g_f2">
+          <mxGeometry x="25" y="116" width="585" height="328" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_loop" value="for batch in lane:&#xa;1. implement (dynamic sub-batch pacing, 1 iter-XX)&#xa;2. ownership/frozen (--no-renames -z, git error hard fail) → exit 3&#xa;3. 429/5xx/net/overflow → retry 1x, keep partial edits, recovery.md, switch&#xa;4. timeout|stall|404 → 0 retry, save patch/untracked, RESET, recovery.md, switch&#xa;   queue empty / model_switch=3 / GLOBAL_AUTH_ERROR → exit 43&#xa;5. post_batch (node --check/JSON/.py py_compile temp · Cross-Lane ·&#xa;   delta prose-only · batch test) → repair (≤3) → commit checkpoint" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#4f46e5;fontSize=9.5;align=left;spacingLeft=10;" vertex="1" parent="g_l1">
+          <mxGeometry x="20" y="42" width="545" height="176" as="geometry" />
+        </mxCell>
+        <mxCell id="a1_st" value="self_test_cmd: persisted repair (≤3, switch cap, repGuard) → A1.READY + peer-context" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#bbf7d0;strokeColor=#16a34a;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_l1">
+          <mxGeometry x="20" y="240" width="545" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="n_stops" value="EXITS &amp; HARD STOPS&#xa;────────────────────&#xa;• exit 1: repair/gate/audit&#xa;• exit 2: cap/budget limit&#xa;• exit 3: ownership/frozen&#xa;• exit 4: BRANCH_MISMATCH&#xa;• exit 5: LOCKED&#xa;• exit 42: RATE_LIMITED&#xa;• exit 43: queue / switch=3&#xa;  / GLOBAL_AUTH_ERROR&#xa;• exit 124: TIMEOUT" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontColor=#7f1d1d;fontSize=10;align=left;spacingLeft=10;fontStyle=1;" vertex="1" parent="g_f2">
+          <mxGeometry x="635" y="148" width="230" height="238" as="geometry" />
+        </mxCell>
+        <mxCell id="g_l2" value="A2 — MiMo (worktree/branch/lock A2)" style="swimlane;whiteSpace=wrap;html=1;fillColor=#f0fdfa;strokeColor=#0d9488;fontStyle=1;fontSize=12;startSize=28;rounded=1;" vertex="1" parent="g_f2">
+          <mxGeometry x="890" y="116" width="585" height="328" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_loop" value="for batch in lane:&#xa;1. implement (dynamic sub-batch pacing, 1 iter-XX)&#xa;2. ownership/frozen (--no-renames -z, git error hard fail) → exit 3&#xa;3. 429/5xx/net/overflow → retry 1x, keep partial edits, recovery.md, switch&#xa;4. timeout|stall|404 → 0 retry, save patch/untracked, RESET, recovery.md, switch&#xa;   queue empty / model_switch=3 / GLOBAL_AUTH_ERROR → exit 43&#xa;5. post_batch (node --check/JSON/.py py_compile temp · Cross-Lane ·&#xa;   delta prose-only · batch test) → repair (≤3) → commit checkpoint" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#0d9488;fontSize=9.5;align=left;spacingLeft=10;" vertex="1" parent="g_l2">
+          <mxGeometry x="20" y="42" width="545" height="176" as="geometry" />
+        </mxCell>
+        <mxCell id="a2_st" value="self_test_cmd: persisted repair (≤3, switch cap, repGuard) → A2.READY + peer-context" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#bbf7d0;strokeColor=#16a34a;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_l2">
+          <mxGeometry x="20" y="240" width="545" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="d_cg" value="dual: A1.READY &amp;&amp; A2.READY&#xa;or mode=single: A1.READY?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f2">
+          <mxGeometry x="615" y="460" width="270" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="n_cg_stop" value="STOP without integration&#xa;report to user" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=11;" vertex="1" parent="g_f2">
+          <mxGeometry x="25" y="471" width="250" height="56" as="geometry" />
+        </mxCell>
+        <mxCell id="n_ig" value="INTEGRATION [runner, integration.lock] — clear stale patches · ownership/frozen/git-error audit · reject symlink 120000 ·&#xa;conflict check + SHA-256 auto-clean (applied_deletions) · cross-lane backstop · test + build · atomic rollback" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e0f2fe;strokeColor=#0284c7;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f2">
+          <mxGeometry x="100" y="562" width="1020" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="n_ig_fail" value="exit 1/6 or exit 3 (OWNERSHIP/SCOPE_VIOLATION)&#xa;trigger_model_fallback: false → enter_plan_mode → 3B" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=10;" vertex="1" parent="g_f2">
+          <mxGeometry x="1160" y="564" width="315" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="g_f3a" value="3A. AUDIT [Helium XHigh, read-only subagent]" style="swimlane;whiteSpace=wrap;html=1;fillColor=#fdf4ff;strokeColor=#a21caf;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="1182" width="1500" height="136" as="geometry" />
+        </mxCell>
+        <mxCell id="n_aud" value="verify (test.log, ownership SHA-256) · git diff (+ phase1b_core_files if core-first) · bug hunt (file:line + evidence)&#xa;write findings.md (7-col table or block format) &amp; audit-report.md → audit-check" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fae8ff;strokeColor=#86198f;fontStyle=1;fontSize=11.5;" vertex="1" parent="g_f3a">
+          <mxGeometry x="120" y="46" width="880" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="n_aud_ret" value="audit invalid: round &lt; 2 → +1 round&#xa;still invalid → REJECT" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=11;" vertex="1" parent="g_f3a">
+          <mxGeometry x="1060" y="48" width="330" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="g_f3b" value="3B. DECIDE [ORCHESTRATOR: Neon High — same session &amp; Plan Mode as 1A]" style="swimlane;whiteSpace=wrap;html=1;fillColor=#eff6ff;strokeColor=#1d4ed8;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="1344" width="1500" height="312" as="geometry" />
+        </mxCell>
+        <mxCell id="d_ev" value="Neon High&#xa;Decision" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=13;" vertex="1" parent="g_f3b">
+          <mxGeometry x="650" y="42" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n_pass" value="PASS&#xa;integration.iteration match · verify PASS&#xa;0 violations · 0 critical/major · audit_valid&#xa;→ diff → Human Approval" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#bbf7d0;strokeColor=#15803d;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f3b">
+          <mxGeometry x="30" y="158" width="340" height="114" as="geometry" />
+        </mxCell>
+        <mxCell id="n_rw" value="REWORK (≤3/task, no reset; integration=null)&#xa;eval.md + handoffs → eval-update&#xa;--agents &lt;lane&gt; --keep-active-model&#xa;--primary-cooldown-sec 600" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f3b">
+          <mxGeometry x="400" y="158" width="345" height="114" as="geometry" />
+        </mxCell>
+        <mxCell id="n_rp" value="REPLAN / L2 alias (≤3/task, no reset)&#xa;re-init model-registry · optional cleanup-worktrees&#xa;→ MCP → 1A → approval&#xa;→ 1B (--update-baseline) → 2" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e0e7ff;strokeColor=#4338ca;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f3b">
+          <mxGeometry x="775" y="158" width="365" height="114" as="geometry" />
+        </mxCell>
+        <mxCell id="n_rej" value="REJECT&#xa;unfixable / cap reached&#xa;→ STOP, escalate to user" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=10.5;" vertex="1" parent="g_f3b">
+          <mxGeometry x="1170" y="158" width="300" height="114" as="geometry" />
+        </mxCell>
+        <!-- Connectors -->
+        <mxCell id="e_doc_stop" value="fail" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;" edge="1" parent="g_s0" source="n_doc" target="n_doc_stop"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_doc_mcp" value="OK" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;" edge="1" parent="g_s0" source="n_doc" target="n_mcp"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_mcp_stop" value="fail" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;" edge="1" parent="g_s0" source="n_mcp" target="n_mcp_stop"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_mcp_p1" value="enrichment only" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#7c3aed;" edge="1" parent="1" source="n_mcp" target="n_p1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_p1_app" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#1d4ed8;" edge="1" parent="g_f1a" source="n_p1" target="d_app"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_app_stop" value="cancel" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;" edge="1" parent="g_f1a" source="d_app" target="n_pstop"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_app_rev" value="revise" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;dashed=1;" edge="1" parent="g_f1a" source="d_app" target="n_p1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_app_b1" value="approve (exit_plan_mode)" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;" edge="1" parent="1" source="d_app" target="n_b1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_b12" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#059669;" edge="1" parent="g_f1b" source="n_b1" target="n_b2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_b23" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#059669;" edge="1" parent="g_f1b" source="n_b2" target="n_b3"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_b3_pre" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#047857;" edge="1" parent="1" source="n_b3" target="n_pre"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_pre_l1" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;" edge="1" parent="g_f2" source="n_pre" target="g_l1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_pre_l2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;" edge="1" parent="g_f2" source="n_pre" target="g_l2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a1_st" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;" edge="1" parent="g_l1" source="a1_loop" target="a1_st"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_a2_st" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0f766e;" edge="1" parent="g_l2" source="a2_loop" target="a2_st"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_st1_cg" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;" edge="1" parent="g_f2" source="a1_st" target="d_cg"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_st2_cg" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#16a34a;" edge="1" parent="g_f2" source="a2_st" target="d_cg"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_cg_no" value="No" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;" edge="1" parent="g_f2" source="d_cg" target="n_cg_stop"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_cg_ig" value="Yes" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0284c7;" edge="1" parent="g_f2" source="d_cg" target="n_ig"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ig_fail" value="FAIL" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;" edge="1" parent="g_f2" source="n_ig" target="n_ig_fail"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ig_aud" value="PASS" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#0284c7;" edge="1" parent="1" source="n_ig" target="n_aud"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_aud_ret" value="invalid" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;" edge="1" parent="g_f3a" source="n_aud" target="n_aud_ret"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ret_aud" value="round &lt; 2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;dashed=1;" edge="1" parent="g_f3a" source="n_aud_ret" target="n_aud"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="1225" y="124" /><mxPoint x="560" y="124" /></Array></mxGeometry></mxCell>
+        <mxCell id="e_aud_ev" value="enter_plan_mode" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#86198f;" edge="1" parent="1" source="n_aud" target="d_ev"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ret_rej" value="still invalid" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;dashed=1;" edge="1" parent="1" source="n_aud_ret" target="n_rej"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_igfail_ev" value="enter_plan_mode" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;dashed=1;" edge="1" parent="1" source="n_ig_fail" target="d_ev"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="1590" y="1094" /><mxPoint x="1590" y="1426" /></Array></mxGeometry></mxCell>
+        <mxCell id="e_ev1" value="PASS" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#15803d;" edge="1" parent="g_f3b" source="d_ev" target="n_pass"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ev2" value="REWORK" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;" edge="1" parent="g_f3b" source="d_ev" target="n_rw"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ev3" value="REPLAN" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;" edge="1" parent="g_f3b" source="d_ev" target="n_rp"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_ev4" value="REJECT" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#dc2626;" edge="1" parent="g_f3b" source="d_ev" target="n_rej"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e_rw_back" value="REWORK → Phase 2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#d97706;dashed=1;" edge="1" parent="1" source="n_rw" target="n_pre"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="632" y="1690" /><mxPoint x="25" y="1690" /><mxPoint x="25" y="568" /></Array></mxGeometry></mxCell>
+        <mxCell id="e_rp_back" value="REPLAN/L2 → MCP → 1A → 1B → 2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeWidth=2;strokeColor=#4338ca;dashed=1;" edge="1" parent="1" source="n_rp" target="n_mcp"><mxGeometry relative="1" as="geometry"><Array as="points"><mxPoint x="1017" y="1720" /><mxPoint x="1605" y="1720" /><mxPoint x="1605" y="228" /></Array></mxGeometry></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
