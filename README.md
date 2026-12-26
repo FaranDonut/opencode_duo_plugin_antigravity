@@ -1,6 +1,6 @@
 # OpenCode Duo × `agy-fast` (`opencode-duo`) `v3.5.0`
 
-![Uploading opencode-duo-detail (1).png…]()
+<img width="2352" height="3861" alt="opencode-duo-detail (1)" src="https://github.com/user-attachments/assets/2f5b6887-6c54-4f70-ab7b-6464bde779f1" /> 
 
 An **opt-in 2-in-1 plugin** runs a Restricted Parallel Swarm with decoupled `/agy-fast` routing. Invoking `"/opencode-duo"` activates `/agy-fast` automatically without editing `agy-fast`.
 
