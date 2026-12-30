@@ -43,14 +43,43 @@ function appendBoundedUtf8(state, chunk) {
   }
 }
 
-function runShellCommand(cmdStr, cwd, timeoutSec = 300) {
+function buildWorktreeShellEnv(repoCwd, worktreeDir) {
+  const env = { ...process.env };
+  if (repoCwd) env.DUO_MAIN_REPO = path.resolve(repoCwd);
+  if (worktreeDir) env.DUO_WORKTREE_DIR = path.resolve(worktreeDir);
+  if (worktreeDir) {
+    const srcDir = path.join(path.resolve(worktreeDir), 'src');
+    try {
+      if (fs.lstatSync(srcDir).isDirectory()) {
+        const cur = env.PYTHONPATH || '';
+        const parts = cur ? cur.split(path.delimiter).filter(Boolean) : [];
+        const srcKey = IS_WIN ? srcDir.toLowerCase() : srcDir;
+        const alreadyFirst = parts.length > 0 && (IS_WIN ? parts[0].toLowerCase() === srcKey : parts[0] === srcKey);
+        if (!alreadyFirst) {
+          env.PYTHONPATH = [
+            srcDir,
+            ...parts.filter((p) => (IS_WIN ? p.toLowerCase() !== srcKey : p !== srcKey)),
+          ].join(path.delimiter);
+        }
+      }
+    } catch {
+      // No src/ directory in worktree — keep PYTHONPATH unchanged.
+    }
+  }
+  return env;
+}
+
+function runShellCommand(cmdStr, cwd, timeoutSec = 300, repoCwd = null) {
   return new Promise((resolve) => {
     const shellBin = IS_WIN ? (process.env.ComSpec || 'cmd.exe') : 'sh';
-    const shellArgs = IS_WIN ? ['/d', '/s', '/c', cmdStr] : ['-lc', cmdStr];
+    const shellArgs = IS_WIN ? ['/d', '/s', '/c', `"${cmdStr}"`] : ['-lc', cmdStr];
     const child = spawn(shellBin, shellArgs, {
       cwd,
+      env: buildWorktreeShellEnv(repoCwd, cwd),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsVerbatimArguments: IS_WIN,
+      detached: !IS_WIN,
+      windowsHide: true,
       shell: false,
     });
     const outState = { decoder: new StringDecoder('utf8'), buf: '', truncated: false };
@@ -60,9 +89,11 @@ function runShellCommand(cmdStr, cwd, timeoutSec = 300) {
       ? setTimeout(() => {
           timedOut = true;
           if (IS_WIN && child.pid) {
-            spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-          } else {
-            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+            spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+          } else if (child.pid) {
+            try { process.kill(-child.pid, 'SIGKILL'); } catch {
+              try { child.kill('SIGKILL'); } catch { /* ignore */ }
+            }
           }
         }, timeoutSec * 1000)
       : null;
@@ -90,6 +121,20 @@ function runShellCommand(cmdStr, cwd, timeoutSec = 300) {
 function saveResult(taskDir, result) {
   const outPath = path.join(taskDir, 'integration', 'result.json');
   writeJsonAtomic(outPath, result);
+  return outPath;
+}
+
+function saveLastAppliedReceipt(taskDir, result) {
+  const outPath = path.join(taskDir, 'integration', 'last-applied.json');
+  writeJsonAtomic(outPath, {
+    passed: true,
+    applied_to_workspace: true,
+    base_commit: result.base_commit,
+    applied_checksums: result.applied_checksums || {},
+    applied_untracked: result.applied_untracked || [],
+    applied_deletions: result.applied_deletions || [],
+    updated_at: result.updated_at || new Date().toISOString(),
+  });
   return outPath;
 }
 
@@ -156,10 +201,20 @@ function validatePatchSafety(targetRoot, patchBuffer, rawEntries = []) {
     }
   }
   const text = patchBuffer ? patchBuffer.toString('utf8') : '';
-  if (SYMLINK_MODE_RE.test(text)) {
-    return { ok: false, file: rawEntries[0]?.path || 'patch', reason: 'Symlink/typechange mode 120000 rejected in patch header' };
-  }
+  let inHunk = false;
   for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      inHunk = false;
+      continue;
+    }
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      continue;
+    }
+    if (inHunk) continue;
+    if (SYMLINK_MODE_RE.test(line)) {
+      return { ok: false, file: rawEntries[0]?.path || 'patch', reason: 'Symlink/typechange mode 120000 rejected in patch header' };
+    }
     let candidate = null;
     if (line.startsWith('--- ')) {
       const p = unquotePatchPath(line.slice(4));
@@ -187,7 +242,10 @@ function validatePatchSafety(targetRoot, patchBuffer, rawEntries = []) {
 }
 
 function planPriorIntegrationCleanup(repoCwd, taskDir, baseCommit, baseLookup) {
-  const prev = readJsonSafe(path.join(taskDir, 'integration', 'result.json'));
+  const latest = readJsonSafe(path.join(taskDir, 'integration', 'result.json'));
+  const prev = (latest && latest.passed === true && latest.applied_to_workspace === true)
+    ? latest
+    : readJsonSafe(path.join(taskDir, 'integration', 'last-applied.json'));
   if (!prev || prev.passed !== true || prev.applied_to_workspace !== true || prev.base_commit !== baseCommit) {
     return { ok: false, reason: 'no_matching_prior_integration', trackedToRestore: [], untrackedToDelete: [], allFiles: [], allFileKeys: new Set() };
   }
@@ -633,7 +691,7 @@ export async function runIntegrationGate({
   let testResult = { ran: false, cmd: null, exit_code: 0, timed_out: false, passed: true, log_file: null };
   const logFile = path.join(integrationDir, 'integration.log');
   if (integrationCmd && integrationCmd.trim()) {
-    const runRes = await runShellCommand(integrationCmd.trim(), intDir, timeoutSec);
+    const runRes = await runShellCommand(integrationCmd.trim(), intDir, timeoutSec, repoCwd);
     const combinedOut = runRes.stderr
       ? `${runRes.stdout}${runRes.stdout && !runRes.stdout.endsWith('\n') ? '\n' : ''}\n--- STDERR ---\n${runRes.stderr}\n`
       : runRes.stdout;
@@ -1089,5 +1147,8 @@ export async function runIntegrationGate({
     updated_at: now,
   };
   saveResult(taskDir, finalResult);
+  if (applyToWorkspace) {
+    saveLastAppliedReceipt(taskDir, finalResult);
+  }
   return { ok: true, exitCode: 0, result: finalResult };
 }

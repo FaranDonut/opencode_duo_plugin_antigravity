@@ -28,7 +28,7 @@
         <mxCell id="g_f1a" value="1A. PLAN [ORCHESTRATOR: Neon High, Plan Mode, read-only]" style="swimlane;whiteSpace=wrap;html=1;fillColor=#eff6ff;strokeColor=#3b82f6;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
           <mxGeometry x="60" y="310" width="730" height="162" as="geometry" />
         </mxCell>
-        <mxCell id="n_p1" value="Read all relevant source files (skip noise dirs; briefing enriches only)&#xa;Draft spec.md · ownership.json (full-swarm | core-first | single) · handoffs&#xa;Opt-in Goldfish 1-pass spec gate (EGM: core-first | &gt;4 files | high-risk)&#xa;→ optional spec-review.md (no repo writes)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#1d4ed8;fontStyle=1;fontSize=9.8;" vertex="1" parent="g_f1a">
+        <mxCell id="n_p1" value="Read all relevant source files (skip noise dirs; briefing enriches only)&#xa;Draft spec.md · ownership.json (default core-first+dual; opt-out full-swarm | single)&#xa;Goldfish 1-pass spec gate (EGM, default on core-first | &gt;4 files | high-risk)&#xa;→ optional spec-review.md (no repo writes)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#1d4ed8;fontStyle=1;fontSize=9.8;" vertex="1" parent="g_f1a">
           <mxGeometry x="25" y="50" width="350" height="86" as="geometry" />
         </mxCell>
         <mxCell id="d_app" value="User approval&#xa;(plan + cost)?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fef9c3;strokeColor=#ca8a04;fontStyle=1;fontSize=11;" vertex="1" parent="g_f1a">
@@ -40,7 +40,7 @@
         <mxCell id="g_f1b" value="1B. FOUNDATION + SHIFT-LEFT INIT [ORCHESTRATOR: Helium High]" style="swimlane;whiteSpace=wrap;html=1;fillColor=#ecfdf5;strokeColor=#10b981;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
           <mxGeometry x="830" y="310" width="730" height="162" as="geometry" />
         </mxCell>
-        <mxCell id="n_b1" value="Write skeleton (or &lt;=60% core-first + stubs),&#xa;spec/ownership/interfaces/handoffs&#xa;Walk Test (ICM) → commit BASE_SHA" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#059669;fontSize=10;" vertex="1" parent="g_f1b">
+        <mxCell id="n_b1" value="Default: core-first (~50%, &lt;=60% cap) + stubs&#xa;(opt-out: full-swarm skeleton) · handoffs&#xa;Walk Test (ICM) → commit BASE_SHA" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#059669;fontSize=10;" vertex="1" parent="g_f1b">
           <mxGeometry x="20" y="50" width="225" height="86" as="geometry" />
         </mxCell>
         <mxCell id="n_b2" value="init --baseline-cmd · --strict-plan&#xa;--require-plan-approval · Workload Guard&#xa;SHA-256 (core + self_test_cmd) · approve-plan · plan-check" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d1fae5;strokeColor=#047857;fontStyle=1;fontSize=10;" vertex="1" parent="g_f1b">
@@ -91,7 +91,7 @@
         <mxCell id="g_f3a" value="3A. AUDIT [Helium XHigh, read-only subagent]" style="swimlane;whiteSpace=wrap;html=1;fillColor=#fdf4ff;strokeColor=#a21caf;fontStyle=1;fontSize=13;startSize=30;rounded=1;" vertex="1" parent="1">
           <mxGeometry x="60" y="1182" width="1500" height="136" as="geometry" />
         </mxCell>
-        <mxCell id="n_aud" value="Optional ocr delegate (preview+rule, (path,status), no fix) · git diff (+ phase1b_core_files if core-first)&#xa;verify (test.log, ownership SHA-256) · bug hunt · Drift (EGM) &amp; Material Behavior&#xa;write findings.md (7-col/block, normalized severity) &amp; compact audit-report.md → audit-check" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fae8ff;strokeColor=#86198f;fontStyle=1;fontSize=10.2;" vertex="1" parent="g_f3a">
+        <mxCell id="n_aud" value="Optional ocr delegate (preview+rule, (path,status), no fix) · git diff (+ phase1b_core_files)&#xa;verify (test.log, ownership SHA-256) · bug hunt · Drift (EGM) &amp; Material Behavior&#xa;write findings.md (7-col/block, normalized severity) &amp; compact audit-report.md → audit-check" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fae8ff;strokeColor=#86198f;fontStyle=1;fontSize=10.2;" vertex="1" parent="g_f3a">
           <mxGeometry x="120" y="46" width="880" height="68" as="geometry" />
         </mxCell>
         <mxCell id="n_aud_ret" value="audit invalid: round &lt; 2 → +1 round&#xa;still invalid → REJECT" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#dc2626;fontStyle=1;fontSize=11;" vertex="1" parent="g_f3a">

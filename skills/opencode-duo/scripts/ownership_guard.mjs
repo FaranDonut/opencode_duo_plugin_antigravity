@@ -9,6 +9,32 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const WIN_PY_STUB_RE = /windowsapps[\\/]+python[\d.]*\.exe$/i;
+
+function resolveSyntaxPython(rootDir) {
+  const isWin = process.platform === 'win32';
+  const local = isWin
+    ? [path.join(rootDir, '.venv', 'Scripts', 'python.exe'), path.join(rootDir, 'venv', 'Scripts', 'python.exe'), process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, 'python.exe') : '']
+    : [path.join(rootDir, '.venv', 'bin', 'python'), path.join(rootDir, 'venv', 'bin', 'python'), process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, 'bin', 'python') : ''];
+  for (const c of local) {
+    if (c && fs.existsSync(c) && !(isWin && WIN_PY_STUB_RE.test(c))) return c;
+  }
+  if (isWin) {
+    const loc = spawnSync('where.exe', ['python'], { encoding: 'utf8', shell: false, windowsHide: true });
+    if (loc.status === 0 && loc.stdout) {
+      for (const line of loc.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+        if (!WIN_PY_STUB_RE.test(line) && fs.existsSync(line)) return line;
+      }
+    }
+    const home = process.env.USERPROFILE || '';
+    for (const c of [path.join(home, 'miniconda3', 'python.exe'), path.join(home, 'anaconda3', 'python.exe')]) {
+      if (fs.existsSync(c)) return c;
+    }
+    return null;
+  }
+  return 'python3';
+}
+
 const WILDCARD_RE = /[*?[\]{}]/;
 const WIN_ABS_RE = /^[A-Za-z]:[\\/]/;
 const WIN_DRIVE_REL_RE = /^[A-Za-z]:/;
@@ -509,7 +535,7 @@ export function restoreWorktreePermissions(worktreeDir) {
     }
     for (const entry of entries) {
       const nameLower = entry.name.toLowerCase();
-      if (nameLower === '.git' || nameLower === '.duo-loop' || nameLower === 'node_modules') continue;
+      if (nameLower === '.git' || nameLower === '.duo-loop' || nameLower === 'node_modules' || nameLower === '.venv') continue;
       if (entry.isSymbolicLink()) continue;
       const full = path.join(dir, entry.name);
       let stat;
@@ -557,16 +583,30 @@ export function auditWorktreeChanges(worktreeDir, baseCommit, editableFiles = []
   } catch {
     nodeModulesIsLink = false;
   }
+  let venvIsLink = false;
+  try {
+    venvIsLink = fs.lstatSync(path.join(worktreeDir, '.venv')).isSymbolicLink();
+  } catch {
+    venvIsLink = false;
+  }
 
   const checkPath = (relRaw, { isTracked = false } = {}) => {
     const norm = normalizeRelPath(relRaw);
     if (!norm || toKey(norm).startsWith('.duo-loop/')) return null;
     const normKey = toKey(norm);
-    // Do not suppress tracked changes or frozen matches even if node_modules was replaced with a symlink.
+    // Do not suppress tracked changes or frozen matches even if node_modules/.venv was replaced with a symlink.
     if (
       nodeModulesIsLink &&
       !isTracked &&
       (normKey === 'node_modules' || normKey.startsWith('node_modules/')) &&
+      !isFrozenMatch(norm, frozenNorm)
+    ) {
+      return null;
+    }
+    if (
+      venvIsLink &&
+      !isTracked &&
+      (normKey === '.venv' || normKey.startsWith('.venv/')) &&
       !isFrozenMatch(norm, frozenNorm)
     ) {
       return null;
@@ -881,7 +921,8 @@ export function runFastSyntaxCheck(rootDir, relFiles = []) {
         errors.push({ file: rel, message: err?.message || 'Invalid JSON' });
       }
     } else if (/\.py$/i.test(rel)) {
-      const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+      const pyBin = resolveSyntaxPython(rootDir);
+      if (!pyBin) continue;
       const tmpCfile = path.join(
         os.tmpdir(),
         `duo-pycheck-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.pyc`
@@ -1027,11 +1068,14 @@ export function evaluateSwarmWorkload(repoCwd, taskDir, normalizedOwnership, opt
 
   const maxFiles = Math.max(a1.file_count, a2.file_count);
   const maxLoc = Math.max(a1.existing_loc, a2.existing_loc);
-  const recommendedTimeoutSec = (maxFiles <= 3 && maxLoc <= 300)
-    ? 180
-    : (maxFiles <= 5 && maxLoc <= 1000)
-      ? 240
-      : 300;
+  const hasFreePrimary = activeLanes.some((aid) => /(?:^|\/)(?:.*-free|big-pickle)$/i.test(String(normalizedOwnership?.[aid]?.primary_model || '')));
+  const hasGreenfieldStub = activeLanes.some((aid) => {
+    const lane = lanes[aid];
+    return lane && lane.file_count > 0 && lane.existing_loc < lane.file_count * 100;
+  });
+  const recommendedTimeoutSec = (hasFreePrimary || hasGreenfieldStub || maxFiles >= 4 || maxLoc > 1000)
+    ? 360
+    : 300;
 
   const warnings = [];
   const overloadErrors = [];
@@ -1148,8 +1192,44 @@ function estimateFileWeight(repoCwd, relPath) {
   }
 }
 
+const BATCH_TEST_RE = /(?:^|\/)tests?\/|(?:\.(?:test|spec)\.[^/]+$|_test\.py$|test_[^/]+\.py$)/i;
+const BATCH_DOC_RE = /(?:^|\/)(?:docs|references)\/|\.md$/i;
+
+export function classifyBatchTier(relPath) {
+  const norm = normalizeRelPath(relPath);
+  if (BATCH_TEST_RE.test(norm)) return 3;
+  if (BATCH_DOC_RE.test(norm)) return 2;
+  return 1;
+}
+
+function lptBalanceItems(items, bucketCount) {
+  const k = Math.max(1, Math.min(items.length, bucketCount));
+  const sorted = [...items].sort((a, b) => (b.weight - a.weight) || (a.origIdx - b.origIdx));
+  const buckets = Array.from({ length: k }, () => ({ items: [], weight: 0 }));
+  for (const item of sorted) {
+    let bestIdx = 0;
+    for (let i = 1; i < buckets.length; i += 1) {
+      if (
+        buckets[i].weight < buckets[bestIdx].weight ||
+        (buckets[i].weight === buckets[bestIdx].weight && buckets[i].items.length < buckets[bestIdx].items.length)
+      ) {
+        bestIdx = i;
+      }
+    }
+    buckets[bestIdx].items.push(item);
+    buckets[bestIdx].weight += item.weight;
+  }
+  return buckets
+    .filter((b) => b.items.length > 0)
+    .map((bucket) => {
+      bucket.items.sort((a, b) => a.origIdx - b.origIdx);
+      return bucket;
+    });
+}
+
 /**
- * Dynamically partitions a lane's editable_files into balanced sub-batches (no hardcoded task counts).
+ * Dynamically partitions a lane's editable_files into phase-ordered, balanced sub-batches.
+ * Tier 1 (impl/config/notebooks) -> Tier 2 (docs/rules) -> Tier 3 (tests) so tests never run ahead of impl.
  * Sub-batches run sequentially inside the SAME iteration (NOT rework, NOT replan, NOT extra iteration).
  */
 export function buildBalancedBatches(
@@ -1226,41 +1306,63 @@ export function buildBalancedBatches(
     };
   }
 
-  // 4. Longest-Processing-Time greedy balancing by (100 + existing_loc), preserving original order per batch.
+  // 4. Phase-ordered LPT balancing: Tier 1 (impl/config) -> Tier 2 (docs/rules) -> Tier 3 (tests).
   const weighted = files.map((file, origIdx) => ({
     file,
     origIdx,
+    tier: classifyBatchTier(file),
     weight: estimateFileWeight(repoCwd, file),
   }));
-  const sorted = [...weighted].sort((a, b) => (b.weight - a.weight) || (a.origIdx - b.origIdx));
 
-  const buckets = Array.from({ length: k }, () => ({ items: [], weight: 0 }));
-  for (const item of sorted) {
-    let bestIdx = 0;
-    for (let i = 1; i < buckets.length; i += 1) {
-      if (
-        buckets[i].weight < buckets[bestIdx].weight ||
-        (buckets[i].weight === buckets[bestIdx].weight && buckets[i].items.length < buckets[bestIdx].items.length)
-      ) {
-        bestIdx = i;
-      }
-    }
-    buckets[bestIdx].items.push(item);
-    buckets[bestIdx].weight += item.weight;
+  let tierGroups = [1, 2, 3]
+    .map((tier) => ({ tier, items: weighted.filter((w) => w.tier === tier) }))
+    .filter((g) => g.items.length > 0);
+
+  // If 3 tiers exist but k == 2, merge Tier 2 (docs) with Tier 1 (impl) so Tier 3 (tests) always runs last.
+  if (tierGroups.length > k && tierGroups.length === 3) {
+    tierGroups = [
+      { tier: 1, items: [...tierGroups[0].items, ...tierGroups[1].items] },
+      tierGroups[2],
+    ];
   }
 
-  const nonEmpty = buckets.filter((b) => b.items.length > 0);
-  const batches = nonEmpty.map((bucket, idx) => {
-    bucket.items.sort((a, b) => a.origIdx - b.origIdx);
-    return {
-      id: `batch-${String(idx + 1).padStart(2, '0')}`,
-      index: idx + 1,
-      label: `Batch ${idx + 1}/${nonEmpty.length}`,
-      editable_files: bucket.items.map((x) => x.file),
-      weight_points: bucket.weight,
-      self_test_cmd: null,
-    };
-  });
+  let nonEmpty;
+  if (tierGroups.length <= 1) {
+    nonEmpty = lptBalanceItems(weighted, k);
+  } else {
+    // Allocate >= 1 bucket per tier, then distribute remaining buckets to highest weight-per-bucket tier.
+    const counts = tierGroups.map(() => 1);
+    let remaining = k - tierGroups.length;
+    while (remaining > 0) {
+      let bestIdx = -1;
+      let bestScore = -1;
+      for (let i = 0; i < tierGroups.length; i += 1) {
+        if (counts[i] >= tierGroups[i].items.length) continue;
+        const totalTierW = tierGroups[i].items.reduce((s, x) => s + x.weight, 0);
+        const score = totalTierW / counts[i];
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) break;
+      counts[bestIdx] += 1;
+      remaining -= 1;
+    }
+    nonEmpty = [];
+    for (let i = 0; i < tierGroups.length; i += 1) {
+      nonEmpty.push(...lptBalanceItems(tierGroups[i].items, counts[i]));
+    }
+  }
+
+  const batches = nonEmpty.map((bucket, idx) => ({
+    id: `batch-${String(idx + 1).padStart(2, '0')}`,
+    index: idx + 1,
+    label: `Batch ${idx + 1}/${nonEmpty.length}`,
+    editable_files: bucket.items.map((x) => x.file),
+    weight_points: bucket.weight,
+    self_test_cmd: null,
+  }));
 
   return { source: 'auto_balanced', mode, batches };
 }

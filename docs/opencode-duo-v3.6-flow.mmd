@@ -1,8 +1,8 @@
 flowchart TD
-  %% OpenCode Duo v3.5.0 — ASD-STE100 English (Hardened Swarm + Shift-Left + Dynamic Sub-Batch Pacing + Ollama qwen3:4b-instruct MCP Enricher)
+  %% OpenCode Duo v3.6.0 — Smart Timeout Preservation + Phase-Ordered Batching + Active-Tool Soft Grace (+60s) + Fail-Fast Free Quota + Clean-Slate Overwrite + 15s Heartbeat
 
   subgraph S0["0. PREFLIGHT [runner]"]
-    D0["doctor: Git (isGitRepo, git_version), CLI, auth_ok, models_ok,<br/>agy-fast, optional ocr (delegate-only), DeepSeek, MiMo,<br/>9-model queue, Ollama (qwen3:4b-instruct), MCP"]
+    D0["doctor: Git (isGitRepo, git_version), CLI, auth_ok, models_ok,<br/>agy-fast, pakai (sistem, decoupled), optional ocr (delegate-only), DeepSeek, Muse Ember 1.1,<br/>9-model queue (Big Pickle -> MiMo ...), Ollama (qwen3:4b-instruct), MCP"]
     D0OK{"All ready?"}
     D0FAIL["exit 127 — ask user:<br/>retry | cancel"]
     D0 --> D0OK
@@ -20,8 +20,8 @@ flowchart TD
   D0OK -- "Yes" --> M1
 
   subgraph S1A["1A. PLAN [ORCHESTRATOR: Neon High, Plan Mode, read-only]"]
-    P1["Enrich w/ CONTEXT_BRIEFING (mandatory Ollama)<br/>Read all relevant source files (skip noise dirs)<br/>Draft/design spec.md, ownership.json (full-swarm|core-first|single),<br/>interfaces.md, handoffs, frozen_files (no repo writes)"]
-    GF["Opt-in Goldfish 1-pass spec gate (EGM)<br/>core-first | >4 files | high-risk | user ask → spec-review.md"]
+    P1["Enrich w/ CONTEXT_BRIEFING (mandatory Ollama)<br/>Read all relevant source files (skip noise dirs)<br/>Draft spec.md, ownership.json (default core-first+dual; opt-out full-swarm|single),<br/>interfaces.md, handoffs, frozen_files (no repo writes)"]
+    GF["Goldfish 1-pass spec gate (EGM, default on core-first)<br/>core-first | >4 files | high-risk | user ask → spec-review.md"]
     PA{"User approval<br/>(plan + cost)"}
     PSTOP["STOP"]
     P1 --> GF
@@ -33,20 +33,20 @@ flowchart TD
   M1OK -- "Yes" --> P1
 
   subgraph S1B["1B. FOUNDATION + SHIFT-LEFT INIT [ORCHESTRATOR: Helium High]"]
-    B1["Write skeleton (or <=60% core-first modules + stubs), spec/ownership/handoffs → Walk Test (ICM) → commit BASE_SHA<br/>SHIFT-LEFT: init --baseline-cmd · --strict-plan · --require-plan-approval · Workload Guard<br/>SHA-256 seal (incl. phase1b_core_files & self_test_cmd) · approve-plan · plan-check PASS → open Monitor"]
+    B1["Write core-first modules (~50% target, <=60% cap) + stubs (opt-out: skeleton), spec/ownership/handoffs → Walk Test (ICM) → commit BASE_SHA<br/>SHIFT-LEFT: init --baseline-cmd · --strict-plan · --require-plan-approval · Workload Guard · clean-slate --overwrite (post-validation)<br/>SHA-256 seal (incl. phase1b_core_files & self_test_cmd) · approve-plan · plan-check PASS → open Monitor"]
   end
 
   PA -- "approve (exit_plan_mode)" --> B1
 
-  subgraph S2["2. SWARM [runner; A1=DeepSeek || A2=MiMo; separate worktrees, branches, atomic locks]"]
+  subgraph S2["2. SWARM [runner; A1=DeepSeek || A2=Muse Ember 1.1; separate worktrees, branches, atomic locks]"]
     PRE["SHIFT-LEFT Pre-Run Gate (acquire .lock pre-read, --require-plan-check / strict_plan,<br/>plan_approval, swarm_runs <= 7, budget, ownership SHA-256, link node_modules, unload Ollama)"]
     subgraph L1["A1 (DeepSeek)"]
-      A1B["Batch k/N: implement (dynamic sub-batch pacing, 1 iter-XX) → ownership/frozen check<br/>429/5xx/net/overflow → retry 1x, keep partial edits, recovery.md, switch model<br/>timeout|stall|404 → 0 retry, save patch/untracked, RESET checkpoint, recovery.md, switch<br/>Post-Batch (node --check/JSON/.py py_compile temp · Cross-Lane · delta prose · test) → repair (<=3) → checkpoint"]
+      A1B["Batch k/N: phase-ordered (impl → docs → tests), lean prompt + cross-task isolation, 15s heartbeat<br/>ownership/frozen check → exit 3 | FreeUsageLimitError (>60s) → FREE_QUOTA_EXHAUSTED (0 retry/switch, exit 43)<br/>429/5xx/net/overflow → retry 1x, keep edits, recovery.md, switch (stability-ordered 9-model queue)<br/>timeout (360s/+60s grace) | stall (150s) → Smart Timeout Preservation if syntax OK, else reset; 404 → reset<br/>Post-Batch (syntax · Cross-Lane · delta prose · test) → repair (<=3) → checkpoint"]
       A1ST["self_test_cmd (persisted repair <=3, switch cap, repGuard) → READY + peer-context"]
       A1B --> A1ST
     end
-    subgraph L2["A2 (MiMo)"]
-      A2B["Batch k/N: implement (dynamic sub-batch pacing, 1 iter-XX) → ownership/frozen check<br/>429/5xx/net/overflow → retry 1x, keep partial edits, recovery.md, switch model<br/>timeout|stall|404 → 0 retry, save patch/untracked, RESET checkpoint, recovery.md, switch<br/>Post-Batch (node --check/JSON/.py py_compile temp · Cross-Lane · delta prose · test) → repair (<=3) → checkpoint"]
+    subgraph L2["A2 (Muse Ember 1.1)"]
+      A2B["Batch k/N: phase-ordered (impl → docs → tests), lean prompt + cross-task isolation, 15s heartbeat<br/>ownership/frozen check → exit 3 | FreeUsageLimitError (>60s) → FREE_QUOTA_EXHAUSTED (0 retry/switch, exit 43)<br/>429/5xx/net/overflow → retry 1x, keep edits, recovery.md, switch (stability-ordered 9-model queue)<br/>timeout (360s/+60s grace) | stall (150s) → Smart Timeout Preservation if syntax OK, else reset; 404 → reset<br/>Post-Batch (syntax · Cross-Lane · delta prose · test) → repair (<=3) → checkpoint"]
       A2ST["self_test_cmd (persisted repair <=3, switch cap, repGuard) → READY + peer-context"]
       A2B --> A2ST
     end
@@ -73,7 +73,7 @@ flowchart TD
   CG -- "Yes" --> IG
 
   subgraph S3A["3A. AUDIT [Helium XHigh, read-only subagent]"]
-    AU["Optional ocr delegate (preview+rule, (path,status), no fix) → git diff (+ phase1b_core_files if core-first)<br/>verify (test.log, ownership SHA-256) · bug hunt · Drift (EGM) & Material Behavior<br/>write findings.md (7-col/block, normalized severity) & compact audit-report.md → audit-check"]
+    AU["Optional ocr delegate (preview+rule, (path,status), no fix) → git diff (+ phase1b_core_files)<br/>verify (test.log, ownership SHA-256) · bug hunt · Drift (EGM) & Material Behavior<br/>write findings.md (7-col/block, normalized severity) & compact audit-report.md → audit-check"]
     AUOK{"Valid?"}
     AURET["round < 2 → +1 audit round<br/>(still invalid → REJECT)"]
     AU --> AUOK

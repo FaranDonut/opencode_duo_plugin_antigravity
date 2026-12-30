@@ -1,5 +1,5 @@
 /**
- * duo-reader.mjs — Strictly read-only parser and snapshot builder for `.duo-loop/` (v3.5.0).
+ * duo-reader.mjs — Strictly read-only parser and snapshot builder for `.duo-loop/` (v3.6.0).
  * Never writes to user repositories, never acquires `.lock`, and only allows hardened read-only git subcommands.
  */
 import { spawnSync } from 'node:child_process';
@@ -147,6 +147,36 @@ export function safeReadJson(filePath) {
     return JSON.parse(raw);
   } catch {
     return null;
+  }
+}
+
+function pushWarning(warnings, code, scope, message, severity = 'warn') {
+  if (!Array.isArray(warnings)) return;
+  warnings.push({
+    code: String(code || 'WARNING'),
+    scope: String(scope || 'monitor'),
+    message: redactSecrets(String(message || '')),
+    severity: severity === 'error' ? 'error' : 'warn',
+  });
+}
+
+function safeReadJsonWithWarning(filePath, warnings, scope) {
+  let exists = false;
+  try {
+    const st = fs.lstatSync(filePath);
+    exists = !st.isSymbolicLink() && st.isFile();
+    if (!exists) return { ok: false, exists: false, data: null };
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { ok: false, exists: false, data: null };
+    pushWarning(warnings, 'UNREADABLE_FILE', scope, `Could not stat ${path.basename(filePath)}: ${err?.message || err}`, 'error');
+    return { ok: false, exists: false, data: null };
+  }
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    return { ok: true, exists: true, data: JSON.parse(raw) };
+  } catch (err) {
+    pushWarning(warnings, 'CORRUPT_JSON', scope, `${path.basename(filePath)} is corrupt or unreadable: ${err?.message || err}`, 'error');
+    return { ok: false, exists: true, data: null };
   }
 }
 
@@ -311,7 +341,7 @@ export function listTasks(cwd) {
       status: String(state.status || 'UNKNOWN'),
       iteration: Number(state.iteration || 0),
       rework_count: Number(state.rework_count || 0),
-      max_rework: Number(state.max_rework || 0),
+      max_rework: Number.isFinite(Number(state.max_rework)) && Number(state.max_rework) > 0 ? Number(state.max_rework) : null,
       model: state.model || null,
       branch: state.branch || null,
       open_findings_count: Array.isArray(state.open_findings) ? state.open_findings.length : 0,
@@ -400,29 +430,83 @@ export function parseSpecMarkdown(raw) {
   const acLines = extractMarkdownSection(lines, /^acceptance\s+criteria\b/i);
   const verifyLines = extractMarkdownSection(lines, /^verification\s+commands\b/i);
 
-  const acceptanceCriteria = [];
-  let autoIdx = 1;
+  // M-09/M-10: Parse checkboxes, plain bullets, numbered items, and Markdown tables;
+  // pre-scan explicit AC-\d+ IDs so auto-assigned IDs never collide.
+  const rawAcEntries = [];
+  const usedIds = new Set();
+  let inFence = false;
+  let inTableBody = false;
   for (const line of acLines) {
-    const m = line.match(/^\s*[-*]\s+\[([ xX])\]\s*(.*)$/);
-    if (!m) continue;
-    const checked = m[1].toLowerCase() === 'x';
-    const textRaw = m[2].trim();
-    const idMatch = textRaw.match(/^\*\*(AC-\d+):?\*\*\s*(.*)$/i) || textRaw.match(/^(AC-\d+):?\s+(.*)$/i);
-    if (idMatch) {
-      acceptanceCriteria.push({
-        id: idMatch[1].toUpperCase(),
-        checked,
-        text: redactSecrets(idMatch[2].trim()),
-      });
-    } else {
-      acceptanceCriteria.push({
-        id: `AC-${autoIdx}`,
-        checked,
-        text: redactSecrets(textRaw),
-      });
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
     }
-    autoIdx += 1;
+    if (inFence) continue;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.startsWith('|')) {
+      if (isTableSeparatorRow(trimmed)) {
+        inTableBody = true;
+        continue;
+      }
+      if (!inTableBody) continue;
+      const cells = splitMarkdownTableRow(trimmed);
+      if (cells.length >= 2) {
+        const c0 = cells[0].replace(/\*|`/g, '').trim();
+        const idHit = c0.match(/^(AC-\d+)$/i);
+        const textRaw = (idHit ? cells[1] : cells.join(' — ')).trim();
+        if (!textRaw) continue;
+        const checked = /^\[x\]$/i.test(cells[2] || '') || /^pass$/i.test((cells[1] || '').replace(/\*|`/g, '').trim());
+        if (idHit) {
+          const explicitId = idHit[1].toUpperCase();
+          usedIds.add(explicitId);
+          rawAcEntries.push({ explicitId, checked, text: textRaw });
+        } else {
+          rawAcEntries.push({ explicitId: null, checked, text: textRaw });
+        }
+      }
+      continue;
+    }
+    inTableBody = false;
+
+    const m =
+      line.match(/^\s*(?:[-*]|\d+[.)])\s+\[([ xX])\]\s*(.*)$/) ||
+      line.match(/^\s*(?:[-*]|\d+[.)])\s+(.*)$/);
+    if (!m) continue;
+    const hasCheckbox = m.length === 3;
+    const checked = hasCheckbox ? m[1].toLowerCase() === 'x' : false;
+    const textRaw = (hasCheckbox ? m[2] : m[1]).trim();
+    if (!textRaw) continue;
+    const idMatch =
+      textRaw.match(/^\*\*(AC-\d+):?\*\*:?\s*(.*)$/i) ||
+      textRaw.match(/^`(AC-\d+)`[:\s—–-]+(.*)$/i) ||
+      textRaw.match(/^(AC-\d+)\s*[:—–-]\s*(.*)$/i) ||
+      textRaw.match(/^(AC-\d+)\s+(.*)$/i);
+    if (idMatch) {
+      const explicitId = idMatch[1].toUpperCase();
+      usedIds.add(explicitId);
+      rawAcEntries.push({ explicitId, checked, text: idMatch[2].trim() || textRaw });
+    } else {
+      rawAcEntries.push({ explicitId: null, checked, text: textRaw });
+    }
   }
+
+  let autoIdx = 1;
+  const acceptanceCriteria = rawAcEntries.map((entry) => {
+    let id = entry.explicitId;
+    if (!id) {
+      while (usedIds.has(`AC-${autoIdx}`)) autoIdx += 1;
+      id = `AC-${autoIdx}`;
+      usedIds.add(id);
+      autoIdx += 1;
+    }
+    return {
+      id,
+      checked: entry.checked,
+      text: redactSecrets(entry.text),
+    };
+  });
 
   return {
     exists: true,
@@ -522,27 +606,38 @@ export function parseEvalMarkdown(raw) {
       decision_maker: null,
       decision: null,
       ac_status: [],
+      ac_parse_warning: null,
       findings: [],
     };
   }
   const lines = raw.split(/\r?\n/);
 
-  const acLines = extractMarkdownSection(lines, /^acceptance\s+criteria\s+status\b/i);
+  // Accept canonical `## Acceptance Criteria Status` heading or bare `## Acceptance Criteria` section.
+  let acLines = extractMarkdownSection(lines, /^acceptance\s+criteria\s+status\b/i);
+  const hadExplicitStatusHeading = acLines.length > 0;
+  if (acLines.length === 0) {
+    acLines = extractMarkdownSection(lines, /^acceptance\s+criteria\b/i);
+  }
   const acStatus = [];
   let inAcBody = false;
   let inFence = false;
+  let hasNonEmptyAcContent = false;
   for (const line of acLines) {
     if (/^\s*```/.test(line)) {
       inFence = !inFence;
       continue;
     }
-    if (inFence || !line.trim().startsWith('|')) continue;
-    if (isTableSeparatorRow(line)) {
+    if (inFence) continue;
+    const trimmed = line.trim();
+    if (!trimmed || /^<!--.*-->$/.test(trimmed)) continue;
+    hasNonEmptyAcContent = true;
+    if (!trimmed.startsWith('|')) continue;
+    if (isTableSeparatorRow(trimmed)) {
       inAcBody = true;
       continue;
     }
     if (!inAcBody) continue;
-    const cells = splitMarkdownTableRow(line);
+    const cells = splitMarkdownTableRow(trimmed);
     if (cells.length >= 2) {
       acStatus.push({
         ac: cells[0].replace(/\*|`/g, '').trim().toUpperCase(),
@@ -551,6 +646,33 @@ export function parseEvalMarkdown(raw) {
       });
     }
   }
+
+  // Fallback: bullet / numbered AC status lines like `- AC-1: PASS — evidence`
+  if (acStatus.length === 0 && hasNonEmptyAcContent) {
+    inFence = false;
+    for (const line of acLines) {
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const bm = line.match(/^\s*(?:[-*]|\d+[.)])\s*(?:\*\*)?`?(AC-\d+)`?(?:\*\*)?\s*[:—–-]\s*(?:\*\*)?`?(PASS|FAIL|PARTIAL|PENDING|SKIPPED|BLOCKED|N\/A)`?(?:\*\*)?(?:\s*(?:[:—–-]|\|)\s*(.*))?$/i);
+      if (bm) {
+        acStatus.push({
+          ac: bm[1].toUpperCase(),
+          status: bm[2].toUpperCase(),
+          evidence: redactSecrets((bm[3] || '').trim()),
+        });
+      }
+    }
+  }
+
+  // M-11: Warn when an AC section has content but yields 0 recognized status rows
+  const acParseWarning = (acStatus.length === 0 && hasNonEmptyAcContent && (hadExplicitStatusHeading || acLines.some((l) => l.trim().startsWith('|'))))
+    ? 'Unrecognized AC format in eval.md'
+    : (acStatus.length === 0 && hasNonEmptyAcContent && !hadExplicitStatusHeading && acLines.some((l) => /\bAC-\d+\b/i.test(l) && !/^\s*[-*]\s*\[[ xX]\]/.test(l))
+      ? 'Unrecognized AC format in eval.md'
+      : null);
 
   // Header-based parsing supports both 6-column eval.md and 7-column findings.md (with Lane).
   const findingLines = extractMarkdownSection(lines, /^findings\b/i);
@@ -611,6 +733,7 @@ export function parseEvalMarkdown(raw) {
     decision_maker: extractMetaField(lines, 'Decision\\s+Maker'),
     decision: extractMetaField(lines, 'Decision'),
     ac_status: acStatus,
+    ac_parse_warning: acParseWarning,
     findings,
   };
 }
@@ -806,7 +929,7 @@ export function derivePhase(state, lock, branchMismatch, liveFrozenViolations, s
   const ORCH_F1 = 'Orchestrator Phase 1 (1A Neon High → 1B Helium High)';
   const SWARM_F2 = isSingle
     ? 'Phase 2 OpenCode Swarm (Single Lane · A1)'
-    : 'Phase 2 OpenCode Swarm (A1 DeepSeek + A2 MiMo)';
+    : 'Phase 2 OpenCode Swarm (A1 DeepSeek + A2 Muse Ember)';
   const AUDIT_F3A = 'Subagent Phase 3A · Helium XHigh (Read-Only)';
   const EVAL_F3B = 'Orchestrator Phase 3B · Neon High (Plan Mode = 1A)';
 
@@ -838,13 +961,15 @@ export function derivePhase(state, lock, branchMismatch, liveFrozenViolations, s
   if (lock?.active && lock.owner === 'audit-check') {
     return { key: 'AUDITING', step_index: 3, phase_code: 'Phase 3A', label: 'Phase 3A · Audit Check', actor: AUDIT_F3A, tone: 'active' };
   }
-  if (branchMismatch || (Array.isArray(liveFrozenViolations) && liveFrozenViolations.length > 0)) {
-    return { key: 'GUARD_BLOCKED', step_index: 3, phase_code: 'Phase 3A', label: 'Guard Blocked', actor: 'Deterministic Scope Guard', tone: 'danger' };
-  }
-
   const status = String(state?.status || '').toUpperCase();
   if (status === 'PASS') {
     return { key: 'PASS', step_index: 4, phase_code: 'Phase 3B', label: 'Phase 3B · PASS', actor: `${EVAL_F3B} → User`, tone: 'success' };
+  }
+  if (status === 'REJECT') {
+    return { key: 'REJECT', step_index: 4, phase_code: 'Phase 3B', label: 'Phase 3B · Rejected', actor: `${EVAL_F3B} → User`, tone: 'danger' };
+  }
+  if (branchMismatch || (Array.isArray(liveFrozenViolations) && liveFrozenViolations.length > 0)) {
+    return { key: 'GUARD_BLOCKED', step_index: 3, phase_code: 'Phase 3A', label: 'Guard Blocked', actor: 'Deterministic Scope Guard', tone: 'danger' };
   }
   if (status === 'SWARM_RUNNING' || status === 'LOCKED') {
     return { key: status, step_index: 2, phase_code: 'Phase 2', label: status === 'LOCKED' ? 'Phase 2 · Locked' : 'Phase 2 · Swarm Running', actor: SWARM_F2, tone: 'active' };
@@ -858,7 +983,9 @@ export function derivePhase(state, lock, branchMismatch, liveFrozenViolations, s
   const dangerLabelMap = {
     REJECT: 'Phase 3B · Rejected',
     TIMEOUT: 'Phase 2 · Timed Out',
+    STALL_TIMEOUT: 'Phase 2 · Stall Timeout',
     RATE_LIMITED: 'Phase 2 · Rate Limited',
+    FREE_QUOTA_EXHAUSTED: 'Free Quota Exhausted',
     SCOPE_VIOLATION: 'Scope Violation',
     OWNERSHIP_VIOLATION: 'Ownership Violation',
     INTEGRATION_CONFLICT: 'Integration Conflict',
@@ -867,6 +994,7 @@ export function derivePhase(state, lock, branchMismatch, liveFrozenViolations, s
     NOT_READY: 'Phase 2 · Not Ready',
     BASELINE_CHECK_FAILED: 'Baseline Check Failed',
     GLOBAL_AUTH_ERROR: 'Global Auth Error',
+    AUDIT_ERROR: 'Audit Error',
     INCOMPLETE_NO_CHANGES: 'Incomplete Output',
     SELF_TEST_FAILED: 'Self-Test Failed',
     SYNTAX_ERROR: 'Syntax Error',
@@ -900,8 +1028,13 @@ export function derivePhase(state, lock, branchMismatch, liveFrozenViolations, s
   }
   if (status === 'EXECUTED') {
     const iter = Number(state?.iteration || 0);
-    if (state?.last_verify && Number(state.last_verify.iteration) === iter) {
+    const hasActiveVerify = Boolean(iter >= 1 && state?.last_verify && Number(state.last_verify.iteration) === iter);
+    const hasActiveAuditValid = Boolean(iter >= 1 && state?.audit_valid && Number(state?.audit_iteration || 0) === iter);
+    if (hasActiveVerify && hasActiveAuditValid) {
       return { key: 'AWAITING_DECISION', step_index: 4, phase_code: 'Phase 3B', label: 'Phase 3B · Awaiting Decision', actor: EVAL_F3B, tone: 'active' };
+    }
+    if (hasActiveVerify) {
+      return { key: 'AUDITING', step_index: 3, phase_code: 'Phase 3A', label: 'Phase 3A · Auditing', actor: AUDIT_F3A, tone: 'active' };
     }
     return { key: 'AWAITING_VERIFY', step_index: 3, phase_code: 'Phase 3A', label: 'Phase 3A · Awaiting Verify', actor: AUDIT_F3A, tone: 'active' };
   }
@@ -922,6 +1055,8 @@ function listIterations(taskDir) {
         has_recovery: false,
         has_test_log: false,
         has_eval: false,
+        has_findings: false,
+        has_audit_report: false,
         has_exec_stderr: false,
         has_exec_report: false,
         has_batch_progress: false,
@@ -951,6 +1086,8 @@ function listIterations(taskDir) {
       if (fs.existsSync(path.join(dir, 'recovery.md'))) rec.has_recovery = true;
       if (fs.existsSync(path.join(dir, 'test.log'))) rec.has_test_log = true;
       if (fs.existsSync(path.join(dir, 'eval.md'))) rec.has_eval = true;
+      if (fs.existsSync(path.join(dir, 'findings.md'))) rec.has_findings = true;
+      if (fs.existsSync(path.join(dir, 'audit-report.md'))) rec.has_audit_report = true;
       if (fs.existsSync(path.join(dir, 'exec-stderr.log'))) rec.has_exec_stderr = true;
       if (fs.existsSync(path.join(dir, 'exec-report.jsonl'))) rec.has_exec_report = true;
       if (fs.existsSync(path.join(dir, 'batch-progress.md'))) rec.has_batch_progress = true;
@@ -1096,7 +1233,14 @@ function normalizeIntegration(raw) {
   };
 }
 
-function normalizeQueueItem(raw, fallbackIndex) {
+function computeCooldownSec(isoTs) {
+  if (typeof isoTs !== 'string' || !isoTs.trim()) return null;
+  const ms = Date.parse(isoTs);
+  if (!Number.isFinite(ms)) return null;
+  return Math.max(0, Math.round((ms - Date.now()) / 1000));
+}
+
+function normalizeQueueItem(raw, fallbackIndex, cooldownsById = null) {
   if (!raw || typeof raw !== 'object') {
     return {
       index: fallbackIndex,
@@ -1106,20 +1250,106 @@ function normalizeQueueItem(raw, fallbackIndex) {
       status: 'UNKNOWN',
       owner: null,
       last_reason: null,
+      cooldown_until: null,
+      cooldown_sec: null,
+      cooldown_category: null,
     };
   }
   const status = typeof raw.status === 'string' && raw.status.trim()
     ? raw.status.trim().toUpperCase()
     : 'UNKNOWN';
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  const cd = (cooldownsById && id && typeof cooldownsById[id] === 'object') ? cooldownsById[id] : null;
+  const cooldownUntil = typeof raw.cooldown_until === 'string' && raw.cooldown_until.trim()
+    ? raw.cooldown_until.trim()
+    : (typeof cd?.cooldown_until === 'string' && cd.cooldown_until.trim() ? cd.cooldown_until.trim() : null);
+  const cooldownCategory = typeof cd?.category === 'string' && cd.category.trim() ? cd.category.trim() : null;
   return {
     index: Number.isFinite(Number(raw.index)) ? Number(raw.index) : fallbackIndex,
-    label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : (typeof raw.id === 'string' ? raw.id : 'Unknown'),
-    id: typeof raw.id === 'string' ? raw.id : '',
+    label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : (id || 'Unknown'),
+    id,
     available: Boolean(raw.available),
     status,
     owner: typeof raw.owner === 'string' ? raw.owner : null,
     last_reason: typeof raw.last_reason === 'string' && raw.last_reason.trim() ? redactSecrets(raw.last_reason) : null,
+    cooldown_until: cooldownUntil,
+    cooldown_sec: computeCooldownSec(cooldownUntil),
+    cooldown_category: cooldownCategory,
   };
+}
+
+function buildCooldownList(cooldownsMap) {
+  if (!cooldownsMap || typeof cooldownsMap !== 'object') return [];
+  const items = [];
+  for (const [model, info] of Object.entries(cooldownsMap)) {
+    if (!info || typeof info !== 'object') continue;
+    const until = typeof info.cooldown_until === 'string' && info.cooldown_until.trim() ? info.cooldown_until.trim() : null;
+    if (!until) continue;
+    items.push({
+      model: String(model),
+      cooldown_until: until,
+      remaining_sec: computeCooldownSec(until),
+      category: typeof info.category === 'string' ? info.category : null,
+    });
+  }
+  items.sort((a, b) => Date.parse(a.cooldown_until) - Date.parse(b.cooldown_until));
+  return items.slice(0, 12);
+}
+
+export function parseModelSwitchEvents(rawTail, agentId = null, maxEvents = 20) {
+  if (!rawTail || typeof rawTail !== 'string') return [];
+  const events = [];
+  for (const rawLine of rawTail.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = line.match(/^\[([^\]]+)\]\s+state=(\S+)\s+event=(\S+)\s+from=(\S+)\s+to=(\S+)\s+category=(\S+)\s+reason=(.*)$/);
+    if (m) {
+      events.push({
+        ts: m[1] || null,
+        agent_id: agentId || 'task',
+        state: m[2] || 'UNKNOWN',
+        event: m[3] || 'EVENT',
+        from: m[4] === '-' ? null : m[4],
+        to: m[5] === '-' ? null : m[5],
+        category: m[6] === '-' ? null : m[6],
+        reason: redactSecrets((m[7] || '').trim()),
+      });
+      continue;
+    }
+    const legacy = line.match(/^\[([^\]]+)\]\s*(.*)$/);
+    if (legacy) {
+      events.push({
+        ts: legacy[1] || null,
+        agent_id: agentId || 'task',
+        state: 'EVENT',
+        event: 'LOG',
+        from: null,
+        to: null,
+        category: null,
+        reason: redactSecrets((legacy[2] || '').trim()),
+      });
+    }
+  }
+  return events.slice(-maxEvents);
+}
+
+function extractGraceSecFromSources(lastReason, events, kind) {
+  const re = kind === 'stall'
+    ? /stall\s+grace\s*\(\+?(\d+)s\)/i
+    : /(?:active-tool\s+soft\s+|soft\s+)grace\s*\(\+?(\d+)s\)/i;
+  if (typeof lastReason === 'string') {
+    const m = lastReason.match(re);
+    if (m) return Number(m[1]);
+  }
+  if (Array.isArray(events)) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i];
+      const text = String(ev?.reason || '');
+      const m = text.match(re);
+      if (m) return Number(m[1]);
+    }
+  }
+  return null;
 }
 
 function redactHistoryEntry(entry) {
@@ -1178,50 +1408,76 @@ export function buildMonitorSnapshot({
     };
   }
 
-  const selectedTaskId =
-    taskId && isValidTaskId(taskId) && tasks.some((t) => t.task_id === taskId)
-      ? taskId
-      : tasks[0].task_id;
+  const warnings = [];
+  const requestedTaskMissing = Boolean(taskId && isValidTaskId(taskId) && !tasks.some((t) => t.task_id === taskId));
+  if (requestedTaskMissing) {
+    pushWarning(
+      warnings,
+      'REQUESTED_TASK_MISSING',
+      taskId,
+      `Requested task "${taskId}" has no valid state.json; showing "${tasks[0].task_id}" instead.`,
+      'warn'
+    );
+  }
+
+  const selectedTaskId = requestedTaskMissing
+    ? tasks[0].task_id
+    : (taskId && isValidTaskId(taskId) ? taskId : tasks[0].task_id);
 
   const taskDir = path.join(ws.selected, '.duo-loop', selectedTaskId);
-  const state = safeReadJson(path.join(taskDir, 'state.json')) || {};
+  const stateRes = safeReadJsonWithWarning(path.join(taskDir, 'state.json'), warnings, selectedTaskId);
+  const state = (stateRes.data && typeof stateRes.data === 'object' && !Array.isArray(stateRes.data)) ? stateRes.data : {};
   const lock = readLockStatus(taskDir);
   const specRaw = safeReadText(path.join(taskDir, 'spec.md'));
   const spec = parseSpecMarkdown(specRaw);
   const iterations = listIterations(taskDir);
 
+  const stateIter = Number(state.iteration || 0);
   let selectedIter = null;
   if (Number.isInteger(iteration) && iteration >= 1 && iterations.some((i) => i.number === iteration)) {
     selectedIter = iteration;
   } else if (iterations.length > 0) {
-    const stateIter = Number(state.iteration || 0);
     selectedIter = iterations.some((i) => i.number === stateIter)
       ? stateIter
       : iterations[iterations.length - 1].number;
-  } else {
-    selectedIter = Math.max(1, Number(state.iteration || 1));
+  } else if (stateIter >= 1) {
+    selectedIter = stateIter;
   }
+  const isHistoricalIteration = Boolean(selectedIter !== null && stateIter > 0 && selectedIter !== stateIter);
 
-  const iterName = `iter-${pad2(selectedIter)}`;
-  const iterDir = path.join(taskDir, iterName);
-  const a1IterDir = path.join(taskDir, 'agent-01', iterName);
-  const a2IterDir = path.join(taskDir, 'agent-02', iterName);
+  const emptySlice = { exists: false, content: '', size_bytes: 0, truncated: false };
+  const iterName = selectedIter !== null ? `iter-${pad2(selectedIter)}` : null;
+  const iterDir = iterName ? path.join(taskDir, iterName) : null;
+  const a1IterDir = iterName ? path.join(taskDir, 'agent-01', iterName) : null;
+  const a2IterDir = iterName ? path.join(taskDir, 'agent-02', iterName) : null;
 
-  const ownershipJson = safeReadJson(path.join(taskDir, 'ownership.json'));
-  const registryJson = safeReadJson(path.join(taskDir, 'runner', 'model-registry.json'));
-  const integrationJson = normalizeIntegration(safeReadJson(path.join(taskDir, 'integration', 'result.json')) || state.integration || null);
+  const ownershipRes = safeReadJsonWithWarning(path.join(taskDir, 'ownership.json'), warnings, `${selectedTaskId}/ownership.json`);
+  const ownershipJson = ownershipRes.data;
+  const registryRes = safeReadJsonWithWarning(path.join(taskDir, 'runner', 'model-registry.json'), warnings, `${selectedTaskId}/model-registry.json`);
+  const registryJson = registryRes.data;
+  const intFileRes = safeReadJsonWithWarning(path.join(taskDir, 'integration', 'result.json'), warnings, `${selectedTaskId}/integration/result.json`);
+  const integrationJson = normalizeIntegration(intFileRes.data || state.integration || null);
   const swarmEnabled = Boolean(state.execution_mode === 'swarm' || ownershipJson);
   const laneMode = state.lane_mode === 'single' || ownershipJson?.mode === 'single' ? 'single' : 'dual';
   const activeLaneIds = laneMode === 'single' ? ['agent-01'] : ['agent-01', 'agent-02'];
 
-  const evalRaw = safeReadText(path.join(iterDir, 'eval.md'));
+  const evalRaw = iterDir ? safeReadText(path.join(iterDir, 'eval.md')) : null;
   const evalData = attachFindingFileUris(ws.selected, parseEvalMarkdown(evalRaw));
+  if (evalData.ac_parse_warning) {
+    pushWarning(warnings, 'AC_PARSE_WARNING', iterName || selectedTaskId, evalData.ac_parse_warning, 'warn');
+  }
 
-  const a1HandoffLog = readFirstExistingTail([path.join(a1IterDir, 'handoff.md'), path.join(taskDir, 'agent-01', 'handoff.md')], 24576);
+  const a1HandoffLog = readFirstExistingTail(
+    [...(a1IterDir ? [path.join(a1IterDir, 'handoff.md')] : []), path.join(taskDir, 'agent-01', 'handoff.md')],
+    24576
+  );
   const a2HandoffLog = laneMode === 'single'
-    ? { exists: false, content: '', size_bytes: 0, truncated: false }
-    : readFirstExistingTail([path.join(a2IterDir, 'handoff.md'), path.join(taskDir, 'agent-02', 'handoff.md')], 24576);
-  const rootHandoffLog = readBoundedTail(path.join(iterDir, 'handoff.md'), 24576);
+    ? emptySlice
+    : readFirstExistingTail(
+        [...(a2IterDir ? [path.join(a2IterDir, 'handoff.md')] : []), path.join(taskDir, 'agent-02', 'handoff.md')],
+        24576
+      );
+  const rootHandoffLog = iterDir ? readBoundedTail(path.join(iterDir, 'handoff.md'), 24576) : emptySlice;
   const handoffLog = rootHandoffLog.exists
     ? rootHandoffLog
     : aggregateLabeledSlices([
@@ -1229,10 +1485,10 @@ export function buildMonitorSnapshot({
         { label: 'agent-02', slice: a2HandoffLog },
       ]);
 
-  const recoveryLog = readBoundedTail(path.join(iterDir, 'recovery.md'), 24576);
+  const recoveryLog = iterDir ? readBoundedTail(path.join(iterDir, 'recovery.md'), 24576) : emptySlice;
   const a1ModelSwitchLog = readBoundedTail(path.join(taskDir, 'agent-01', 'model-switch.log'), 16384);
   const a2ModelSwitchLog = laneMode === 'single'
-    ? { exists: false, content: '', size_bytes: 0, truncated: false }
+    ? emptySlice
     : readBoundedTail(path.join(taskDir, 'agent-02', 'model-switch.log'), 16384);
   const rootModelSwitchLog = readBoundedTail(path.join(taskDir, 'model-switch.log'), 16384);
   const modelSwitchLog = rootModelSwitchLog.exists
@@ -1242,32 +1498,32 @@ export function buildMonitorSnapshot({
         { label: 'agent-02', slice: a2ModelSwitchLog },
       ]);
 
-  const testLog = readBoundedTail(path.join(iterDir, 'test.log'), 24576);
-  const evalLog = readBoundedTail(path.join(iterDir, 'eval.md'), 24576);
-  const findingsLog = readBoundedTail(path.join(iterDir, 'findings.md'), 24576);
-  const auditReportLog = readBoundedTail(path.join(iterDir, 'audit-report.md'), 24576);
+  const testLog = iterDir ? readBoundedTail(path.join(iterDir, 'test.log'), 24576) : emptySlice;
+  const evalLog = iterDir ? readBoundedTail(path.join(iterDir, 'eval.md'), 24576) : emptySlice;
+  const findingsLog = iterDir ? readBoundedTail(path.join(iterDir, 'findings.md'), 24576) : emptySlice;
+  const auditReportLog = iterDir ? readBoundedTail(path.join(iterDir, 'audit-report.md'), 24576) : emptySlice;
   const contextBriefingLog = readBoundedTail(path.join(taskDir, 'context-briefing.md'), 24576);
   const baselineCheckLog = readBoundedTail(path.join(taskDir, 'baseline-check.log'), 16384);
   const integrationLog = readBoundedTail(path.join(taskDir, 'integration', 'integration.log'), 24576);
 
-  const a1RecoveryLog = readBoundedTail(path.join(a1IterDir, 'recovery.md'), 24576);
-  const a2RecoveryLog = laneMode === 'single'
-    ? { exists: false, content: '', size_bytes: 0, truncated: false }
+  const a1RecoveryLog = a1IterDir ? readBoundedTail(path.join(a1IterDir, 'recovery.md'), 24576) : emptySlice;
+  const a2RecoveryLog = (laneMode === 'single' || !a2IterDir)
+    ? emptySlice
     : readBoundedTail(path.join(a2IterDir, 'recovery.md'), 24576);
-  const a1BatchProgressLog = readBoundedTail(path.join(a1IterDir, 'batch-progress.md'), 24576);
-  const a2BatchProgressLog = laneMode === 'single'
-    ? { exists: false, content: '', size_bytes: 0, truncated: false }
+  const a1BatchProgressLog = a1IterDir ? readBoundedTail(path.join(a1IterDir, 'batch-progress.md'), 24576) : emptySlice;
+  const a2BatchProgressLog = (laneMode === 'single' || !a2IterDir)
+    ? emptySlice
     : readBoundedTail(path.join(a2IterDir, 'batch-progress.md'), 24576);
   const a1PeerContextLog = readBoundedTail(path.join(taskDir, 'runner', 'peer-context-agent-01.md'), 24576);
   const a2PeerContextLog = laneMode === 'single'
-    ? { exists: false, content: '', size_bytes: 0, truncated: false }
+    ? emptySlice
     : readBoundedTail(path.join(taskDir, 'runner', 'peer-context-agent-02.md'), 24576);
 
-  const a1StderrLog = readBoundedTail(path.join(a1IterDir, 'exec-stderr.log'), 16384);
-  const a2StderrLog = laneMode === 'single'
-    ? { exists: false, content: '', size_bytes: 0, truncated: false }
+  const a1StderrLog = a1IterDir ? readBoundedTail(path.join(a1IterDir, 'exec-stderr.log'), 16384) : emptySlice;
+  const a2StderrLog = (laneMode === 'single' || !a2IterDir)
+    ? emptySlice
     : readBoundedTail(path.join(a2IterDir, 'exec-stderr.log'), 16384);
-  const rootStderrLog = readBoundedTail(path.join(iterDir, 'exec-stderr.log'), 16384);
+  const rootStderrLog = iterDir ? readBoundedTail(path.join(iterDir, 'exec-stderr.log'), 16384) : emptySlice;
   const stderrLog = rootStderrLog.exists
     ? rootStderrLog
     : aggregateLabeledSlices([
@@ -1275,15 +1531,15 @@ export function buildMonitorSnapshot({
         { label: 'agent-02', slice: a2StderrLog },
       ]);
 
-  const a1ReportRaw = safeReadText(path.join(a1IterDir, 'exec-report.jsonl'));
+  const a1ReportRaw = a1IterDir ? safeReadText(path.join(a1IterDir, 'exec-report.jsonl')) : null;
   const a1ExecReport = parseExecReportSummary(a1ReportRaw);
   const a1ExecReportSlice = buildExecReportLogSlice(a1ExecReport, a1ReportRaw);
 
-  const a2ReportRaw = laneMode === 'single' ? null : safeReadText(path.join(a2IterDir, 'exec-report.jsonl'));
+  const a2ReportRaw = (laneMode === 'single' || !a2IterDir) ? null : safeReadText(path.join(a2IterDir, 'exec-report.jsonl'));
   const a2ExecReport = parseExecReportSummary(a2ReportRaw);
   const a2ExecReportSlice = buildExecReportLogSlice(a2ExecReport, a2ReportRaw);
 
-  const reportRaw = safeReadText(path.join(iterDir, 'exec-report.jsonl'));
+  const reportRaw = iterDir ? safeReadText(path.join(iterDir, 'exec-report.jsonl')) : null;
   const rootExecReport = parseExecReportSummary(reportRaw);
   const rootExecReportSlice = buildExecReportLogSlice(rootExecReport, reportRaw);
 
@@ -1305,9 +1561,25 @@ export function buildMonitorSnapshot({
   } : null;
 
   const swarmAgents = swarmEnabled ? activeLaneIds.map((aid) => {
-    const ast = safeReadJson(path.join(taskDir, aid, 'state.json')) || {};
+    const astRes = safeReadJsonWithWarning(path.join(taskDir, aid, 'state.json'), warnings, `${selectedTaskId}/${aid}/state.json`);
+    const ast = (astRes.data && typeof astRes.data === 'object' && !Array.isArray(astRes.data)) ? astRes.data : {};
     const lk = swarmLocks[aid];
     const own = ownershipJson?.[aid] || {};
+    const startMs = ast.started_at ? Date.parse(String(ast.started_at)) : NaN;
+    const endMs = ast.finished_at ? Date.parse(String(ast.finished_at)) : Date.now();
+    const elapsedSec = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+      ? Math.round((endMs - startMs) / 1000)
+      : null;
+    const agentSwitchSlice = aid === 'agent-01' ? a1ModelSwitchLog : a2ModelSwitchLog;
+    const switchTail = agentSwitchSlice?.exists ? agentSwitchSlice.content : (rootModelSwitchLog?.exists ? rootModelSwitchLog.content : '');
+    const failoverEvents = parseModelSwitchEvents(switchTail, aid, 20);
+    const lastReasonRedacted = typeof ast.last_reason === 'string' ? redactSecrets(ast.last_reason) : null;
+    const graceExtraSec = Number.isFinite(Number(ast.grace_extra_sec)) && Number(ast.grace_extra_sec) > 0
+      ? Number(ast.grace_extra_sec)
+      : extractGraceSecFromSources(lastReasonRedacted, failoverEvents, 'soft');
+    const stallGraceSec = Number.isFinite(Number(ast.stall_grace_sec)) && Number(ast.stall_grace_sec) > 0
+      ? Number(ast.stall_grace_sec)
+      : extractGraceSecFromSources(lastReasonRedacted, failoverEvents, 'stall');
     return {
       agent_id: aid,
       status: String(ast.status || 'INITIALIZED'),
@@ -1331,13 +1603,24 @@ export function buildMonitorSnapshot({
       completed_batches: Number(ast.completed_batches || 0),
       total_batches: Number(ast.total_batches || 0),
       batch_progress_file: ast.batch_progress_file || null,
-      changed_files: Array.isArray(ast.changed_files) ? ast.changed_files : [],
+      changed_files: Array.isArray(ast.changed_files) ? ast.changed_files.map((f) => redactSecrets(String(f))) : [],
       frozen_violations: Array.isArray(ast.frozen_violations) ? ast.frozen_violations : [],
       ownership_violations: Array.isArray(ast.ownership_violations) ? ast.ownership_violations : [],
-      last_operation: ast.last_operation || null,
+      last_operation: typeof ast.last_operation === 'string' ? redactSecrets(ast.last_operation) : null,
       last_category: ast.last_category || null,
-      last_reason: typeof ast.last_reason === 'string' ? redactSecrets(ast.last_reason) : null,
+      last_reason: lastReasonRedacted,
       last_error: typeof ast.last_error === 'string' ? redactSecrets(ast.last_error) : null,
+      heartbeat_at: typeof ast.heartbeat_at === 'string' ? ast.heartbeat_at : null,
+      grace_extended: Boolean(ast.grace_extended),
+      stall_grace_extended: Boolean(ast.stall_grace_extended),
+      grace_extra_sec: graceExtraSec,
+      stall_grace_sec: stallGraceSec,
+      failover_events: failoverEvents,
+      started_at: typeof ast.started_at === 'string' ? ast.started_at : null,
+      finished_at: typeof ast.finished_at === 'string' ? ast.finished_at : null,
+      elapsed_sec: elapsedSec,
+      retry_after_ms: Number.isFinite(Number(ast.retry_after_ms)) ? Number(ast.retry_after_ms) : null,
+      reset_at: typeof ast.reset_at === 'string' ? ast.reset_at : null,
       recovery_file: ast.recovery_file || null,
       lock_active: Boolean(lk?.active),
       history: Array.isArray(ast.history) ? ast.history.slice(-15).map(redactHistoryEntry) : [],
@@ -1355,22 +1638,38 @@ export function buildMonitorSnapshot({
     ownership: ownershipJson || null,
     workload: state.workload || null,
     agents: swarmAgents,
-    queue: Array.isArray(registryJson?.queue) ? registryJson.queue.map((q, idx) => normalizeQueueItem(q, idx + 1)) : [],
+    queue: Array.isArray(registryJson?.queue) ? registryJson.queue.map((q, idx) => normalizeQueueItem(q, idx + 1, registryJson?.cooldowns)) : [],
+    cooldowns: buildCooldownList(registryJson?.cooldowns),
     integration: integrationJson,
   };
 
   const git = collectGitGuardAndDiff(ws.selected, state);
   const phase = derivePhase(state, lock, git.branch_mismatch, git.live_frozen_violations, swarmLocks, laneMode);
 
-  // Grab latest eval across iterations for Overview AC status if selected iter lacks eval.md
+  // Grab latest eval across iterations ONLY when selected iter lacks eval.md (never mask an existing
+  // eval.md's unrecognized format), and track ac_eval_source_iteration explicitly (M-23).
   let overviewEval = evalData;
+  let acEvalSourceIteration = evalData.exists && evalData.ac_status.length > 0 ? selectedIter : null;
   if (!evalData.exists) {
     for (let i = iterations.length - 1; i >= 0; i -= 1) {
       if (!iterations[i].has_eval) continue;
       const latestEvalRaw = safeReadText(path.join(taskDir, iterations[i].name, 'eval.md'));
       if (latestEvalRaw) {
-        overviewEval = attachFindingFileUris(ws.selected, parseEvalMarkdown(latestEvalRaw));
-        break;
+        const parsed = attachFindingFileUris(ws.selected, parseEvalMarkdown(latestEvalRaw));
+        if (parsed.ac_status.length > 0) {
+          overviewEval = parsed;
+          acEvalSourceIteration = iterations[i].number;
+          if (selectedIter !== null && iterations[i].number !== selectedIter) {
+            pushWarning(
+              warnings,
+              'AC_FALLBACK_SOURCE',
+              iterName || selectedTaskId,
+              `AC status shown from ${iterations[i].name} (no eval.md for ${iterName} yet).`,
+              'warn'
+            );
+          }
+          break;
+        }
       }
     }
   }
@@ -1431,6 +1730,8 @@ export function buildMonitorSnapshot({
     available_workspaces: ws.available_workspaces,
     tasks,
     selected_task_id: selectedTaskId,
+    requested_task_missing: requestedTaskMissing,
+    warnings,
     task: {
       task_id: selectedTaskId,
       state: {
@@ -1440,7 +1741,7 @@ export function buildMonitorSnapshot({
         model: state.model || null,
         fallback_model: fallbackModel,
         active_model: failover.active_model,
-        max_rework: Number(state.max_rework || 0),
+        max_rework: Number.isFinite(Number(state.max_rework)) && Number(state.max_rework) > 0 ? Number(state.max_rework) : null,
         replan_count: Number(state.replan_count || 0),
         max_replan: Number(state.max_replan || 3),
         swarm_runs: Number(state.swarm_runs || 0),
@@ -1460,7 +1761,7 @@ export function buildMonitorSnapshot({
         foundation_commit: git.base_commit,
         foundation_tag: state.foundation_tag || null,
         branch: state.branch || null,
-        iteration: Number(state.iteration || 0),
+        iteration: stateIter,
         rework_count: Number(state.rework_count || 0),
         session_id: state.session_id || null,
         status: String(state.status || 'UNKNOWN'),
@@ -1484,10 +1785,15 @@ export function buildMonitorSnapshot({
       spec: {
         ...spec,
         merged_acceptance_criteria: mergedAc,
+        ac_eval_source_iteration: acEvalSourceIteration,
+        ac_parse_warning: evalData.ac_parse_warning || null,
       },
       git,
       iterations,
       selected_iteration: selectedIter,
+      is_historical_iteration: isHistoricalIteration,
+      ac_eval_source_iteration: acEvalSourceIteration,
+      warnings,
       iteration_data: {
         number: selectedIter,
         name: iterName,

@@ -1,9 +1,10 @@
 /**
- * swarm_coordinator.mjs — Restricted Parallel Swarm coordinator for opencode-duo v3.5.0.
- * Runs Agent 01 (DeepSeek) and Agent 02 (MiMo) concurrently in isolated Git worktrees anchored
+ * swarm_coordinator.mjs — Restricted Parallel Swarm coordinator for opencode-duo v3.6.0.
+ * Runs Agent 01 (DeepSeek) and Agent 02 (Muse Ember 1.1) concurrently in isolated Git worktrees anchored
  * to the same baseline SHA, with immutable exact-file ownership, per-agent locks, per-batch
  * commit checkpoints, bounded repair (3/batch & lane test), bounded model_switch (3/batch),
- * checkpoint reset on timeout/stall/404, shared 9-model atomic fallback queue, and Integration Gate.
+ * smart timeout preservation, active-tool soft grace (+60s), live 15s heartbeat, fail-fast
+ * shared free-quota handling, shared 9-model atomic fallback queue, and Integration Gate.
  * Zero runtime dependencies.
  */
 import { execFile, spawn } from 'node:child_process';
@@ -24,6 +25,7 @@ import {
   validateCompletionContract,
 } from './failover_controller.mjs';
 import {
+  markSharedFreeModelsCooldown,
   readModelRegistry,
   reserveNextFallbackModel,
 } from './fallback_queue.mjs';
@@ -160,12 +162,39 @@ function resolveBinaryFromPath(name) {
   });
 }
 
-function spawnShellCommandAsync(cmdStr, cwd, timeoutSec) {
+function buildWorktreeShellEnv(repoCwd, worktreeDir) {
+  const env = { ...process.env };
+  if (repoCwd) env.DUO_MAIN_REPO = path.resolve(repoCwd);
+  if (worktreeDir) env.DUO_WORKTREE_DIR = path.resolve(worktreeDir);
+  if (worktreeDir) {
+    const srcDir = path.join(path.resolve(worktreeDir), 'src');
+    try {
+      if (fs.lstatSync(srcDir).isDirectory()) {
+        const cur = env.PYTHONPATH || '';
+        const parts = cur ? cur.split(path.delimiter).filter(Boolean) : [];
+        const srcKey = IS_WIN ? srcDir.toLowerCase() : srcDir;
+        const alreadyFirst = parts.length > 0 && (IS_WIN ? parts[0].toLowerCase() === srcKey : parts[0] === srcKey);
+        if (!alreadyFirst) {
+          env.PYTHONPATH = [
+            srcDir,
+            ...parts.filter((p) => (IS_WIN ? p.toLowerCase() !== srcKey : p !== srcKey)),
+          ].join(path.delimiter);
+        }
+      }
+    } catch {
+      // No src/ directory in worktree — keep PYTHONPATH unchanged.
+    }
+  }
+  return env;
+}
+
+function spawnShellCommandAsync(cmdStr, cwd, timeoutSec, repoCwd = null) {
   return new Promise((resolve) => {
     const shellBin = IS_WIN ? (process.env.ComSpec || 'cmd.exe') : 'sh';
     const shellArgs = IS_WIN ? ['/d', '/s', '/c', `"${cmdStr}"`] : ['-lc', cmdStr];
     const child = spawn(shellBin, shellArgs, {
       cwd,
+      env: buildWorktreeShellEnv(repoCwd, cwd),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsVerbatimArguments: IS_WIN,
       detached: !IS_WIN,
@@ -195,7 +224,38 @@ function spawnShellCommandAsync(cmdStr, cwd, timeoutSec) {
   });
 }
 
-function spawnBinaryAsync(binPath, args, cwd, timeoutSec, stallTimeoutSec = 0) {
+const DEFAULT_SOFT_GRACE_SEC = 60;
+const DEFAULT_ACTIVE_WINDOW_MS = 30_000;
+const DEFAULT_HEARTBEAT_MS = 15_000;
+const DEFAULT_STALL_EXTEND_MAX_MS = 300_000;
+const SMART_PRESERVE_CATEGORIES = new Set(['TIMEOUT', 'STALL_TIMEOUT']);
+const SHELL_TOOL_NAME_RE = /^(bash|shell|powershell|pwsh|cmd|exec|terminal|run_command|sh)$/i;
+const TERMINAL_TOOL_STATUSES = new Set(['completed', 'done', 'error', 'failed', 'cancelled', 'canceled']);
+
+function parseLiveOpFromLine(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed || trimmed[0] !== '{') return null;
+  try {
+    const ev = JSON.parse(trimmed);
+    if (ev.type === 'tool_use' && ev.part) {
+      const toolName = String(ev.part.tool || ev.part.name || 'tool');
+      const inputObj = ev.part.state?.input || ev.part.input || {};
+      const cmdStr = typeof inputObj.command === 'string' ? inputObj.command : '';
+      const targetPath = typeof inputObj.path === 'string'
+        ? inputObj.path
+        : (typeof inputObj.filePath === 'string' ? inputObj.filePath : '');
+      const summary = cmdStr
+        ? cmdStr.slice(0, 100)
+        : (targetPath ? targetPath.slice(0, 100) : String(ev.part.state?.title || '').slice(0, 100));
+      return summary ? `${toolName}: ${summary}` : toolName;
+    }
+  } catch {
+    // Ignore non-JSON lines
+  }
+  return null;
+}
+
+function spawnBinaryAsync(binPath, args, cwd, timeoutSec, stallTimeoutSec = 0, options = {}) {
   return new Promise((resolve) => {
     const isCmdShim = IS_WIN && /\.(cmd|bat)$/i.test(binPath);
     let child;
@@ -204,6 +264,7 @@ function spawnBinaryAsync(binPath, args, cwd, timeoutSec, stallTimeoutSec = 0) {
         const cmdLine = buildCmdShimLine(binPath, args);
         child = spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
           cwd,
+          ...(options.env ? { env: options.env } : {}),
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsVerbatimArguments: true,
           windowsHide: true,
@@ -212,6 +273,7 @@ function spawnBinaryAsync(binPath, args, cwd, timeoutSec, stallTimeoutSec = 0) {
       } else {
         child = spawn(binPath, args, {
           cwd,
+          ...(options.env ? { env: options.env } : {}),
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: !IS_WIN,
           windowsHide: true,
@@ -219,29 +281,159 @@ function spawnBinaryAsync(binPath, args, cwd, timeoutSec, stallTimeoutSec = 0) {
         });
       }
     } catch (err) {
-      resolve({ status: -1, signal: null, pid: null, stdout: '', stderr: err?.message || String(err), timedOut: false, stalled: false });
+      resolve({ status: -1, signal: null, pid: null, stdout: '', stderr: err?.message || String(err), timedOut: false, stalled: false, graceExtended: false });
       return;
     }
 
     const outCol = makeBoundedCollector();
     const errCol = makeBoundedCollector();
+    const startedAt = Date.now();
+    let lastOutputAt = startedAt;
     let timedOut = false;
     let stalled = false;
+    let graceUsed = false;
     let stallTimer = null;
+    let graceTimer = null;
+    let heartbeatTimer = null;
+    let liveLineBuf = '';
+    let liveLastOp = null;
+    let lastMeaningfulEventType = null;
+    const pendingShellCallIds = new Set();
+    let stallExtendedForCurrentGap = false;
+    let stallGraceExtendedEver = false;
+
+    const updateInFlightStateFromLine = (line) => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed || trimmed[0] !== '{') return;
+      try {
+        const ev = JSON.parse(trimmed);
+        if (ev.type === 'background_wait') {
+          lastMeaningfulEventType = 'background_wait';
+          return;
+        }
+        if (ev.type === 'tool_use' || ev.part?.type === 'tool') {
+          const part = ev.part || ev;
+          const toolName = String(part.tool || part.name || ev.tool || '');
+          const callId = String(part.callID || part.callId || part.id || ev.callID || ev.callId || ev.id || '');
+          const status = String(part.state?.status || ev.state?.status || '').toLowerCase();
+          if (SHELL_TOOL_NAME_RE.test(toolName)) {
+            if (status === 'running' || status === 'pending') {
+              if (callId) pendingShellCallIds.add(callId);
+              lastMeaningfulEventType = 'shell_running';
+            } else if (TERMINAL_TOOL_STATUSES.has(status)) {
+              if (callId) pendingShellCallIds.delete(callId);
+              if (pendingShellCallIds.size === 0) lastMeaningfulEventType = 'other';
+            }
+          } else if (pendingShellCallIds.size === 0) {
+            lastMeaningfulEventType = 'other';
+          }
+          return;
+        }
+        if (ev.type === 'tool_result') {
+          const callId = String(ev.callID || ev.callId || ev.id || ev.part?.callID || '');
+          if (callId) pendingShellCallIds.delete(callId);
+          if (pendingShellCallIds.size === 0) lastMeaningfulEventType = 'other';
+          return;
+        }
+        if (ev.type === 'step_finish' || ev.type === 'error') {
+          pendingShellCallIds.clear();
+          lastMeaningfulEventType = 'other';
+          return;
+        }
+        if (ev.type === 'step_start' || ev.type === 'text') {
+          if (pendingShellCallIds.size === 0) lastMeaningfulEventType = 'other';
+        }
+      } catch {
+        // Ignore non-JSON lines
+      }
+    };
+
+    const isInFlightSilentWork = () => (
+      lastMeaningfulEventType === 'background_wait' || pendingShellCallIds.size > 0
+    );
+
+    const graceSec = Number.isFinite(Number(options.graceSec)) && Number(options.graceSec) >= 0
+      ? Number(options.graceSec)
+      : (timeoutSec >= 60 ? DEFAULT_SOFT_GRACE_SEC : 0);
+    const activeWindowMs = Number.isFinite(Number(options.activeWindowMs)) && Number(options.activeWindowMs) > 0
+      ? Number(options.activeWindowMs)
+      : DEFAULT_ACTIVE_WINDOW_MS;
+    const heartbeatMs = Number.isFinite(Number(options.heartbeatMs)) && Number(options.heartbeatMs) > 0
+      ? Number(options.heartbeatMs)
+      : DEFAULT_HEARTBEAT_MS;
+    const onHeartbeat = typeof options.onHeartbeat === 'function' ? options.onHeartbeat : null;
+
+    const clearAllTimers = () => {
+      if (timer) clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (stallTimer) clearTimeout(stallTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+    };
 
     const resetStallTimer = () => {
       if (!(stallTimeoutSec > 0)) return;
       if (stallTimer) clearTimeout(stallTimer);
+      const stallTimeoutMs = stallTimeoutSec * 1000;
       stallTimer = setTimeout(() => {
-        if (!timedOut) {
-          stalled = true;
-          void killProcessTreeAsync(child.pid);
+        if (timedOut) return;
+        if (!stallExtendedForCurrentGap && isInFlightSilentWork()) {
+          const targetTotalSilenceMs = Math.min(Math.max(stallTimeoutMs, DEFAULT_STALL_EXTEND_MAX_MS), stallTimeoutMs * 2);
+          const silentSoFarMs = Date.now() - lastOutputAt;
+          const extraMs = targetTotalSilenceMs - silentSoFarMs;
+          const remainingWallMs = timeoutSec > 0 ? Math.max(0, (startedAt + timeoutSec * 1000) - Date.now()) : extraMs;
+          const grantMs = timeoutSec > 0 ? Math.min(extraMs, remainingWallMs) : extraMs;
+          if (grantMs > 0) {
+            stallExtendedForCurrentGap = true;
+            stallGraceExtendedEver = true;
+            if (onHeartbeat) {
+              try {
+                onHeartbeat({
+                  event: 'STALL_GRACE',
+                  lastOp: liveLastOp,
+                  elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+                  graceExtended: graceUsed,
+                  stallGraceExtended: true,
+                  extendMs: grantMs,
+                });
+              } catch { /* ignore */ }
+            }
+            stallTimer = setTimeout(() => {
+              if (!timedOut) {
+                stalled = true;
+                void killProcessTreeAsync(child.pid);
+              }
+            }, grantMs);
+            return;
+          }
         }
-      }, stallTimeoutSec * 1000);
+        stalled = true;
+        void killProcessTreeAsync(child.pid);
+      }, stallTimeoutMs);
     };
 
     const timer = timeoutSec > 0
       ? setTimeout(() => {
+          const recentlyActive = (Date.now() - lastOutputAt) < activeWindowMs;
+          if (!graceUsed && graceSec > 0 && recentlyActive) {
+            graceUsed = true;
+            if (onHeartbeat) {
+              try {
+                onHeartbeat({
+                  event: 'SOFT_GRACE',
+                  lastOp: liveLastOp,
+                  elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+                  graceExtended: true,
+                  graceSec,
+                });
+              } catch { /* ignore */ }
+            }
+            graceTimer = setTimeout(() => {
+              timedOut = true;
+              if (stallTimer) clearTimeout(stallTimer);
+              void killProcessTreeAsync(child.pid);
+            }, graceSec * 1000);
+            return;
+          }
           timedOut = true;
           if (stallTimer) clearTimeout(stallTimer);
           void killProcessTreeAsync(child.pid);
@@ -250,20 +442,51 @@ function spawnBinaryAsync(binPath, args, cwd, timeoutSec, stallTimeoutSec = 0) {
 
     resetStallTimer();
 
-    child.stdout.on('data', (chunk) => { outCol.push(chunk); resetStallTimer(); });
-    child.stderr.on('data', (chunk) => { errCol.push(chunk); resetStallTimer(); });
+    if (onHeartbeat && heartbeatMs > 0) {
+      heartbeatTimer = setInterval(() => {
+        try {
+          onHeartbeat({
+            event: 'HEARTBEAT',
+            lastOp: liveLastOp,
+            elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+            graceExtended: graceUsed,
+          });
+        } catch { /* ignore */ }
+      }, heartbeatMs);
+      if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+    }
+
+    child.stdout.on('data', (chunk) => {
+      lastOutputAt = Date.now();
+      stallExtendedForCurrentGap = false;
+      outCol.push(chunk);
+      resetStallTimer();
+      liveLineBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      const lines = liveLineBuf.split(/\r?\n/);
+      liveLineBuf = lines.pop() || '';
+      for (const ln of lines) {
+        updateInFlightStateFromLine(ln);
+        const op = parseLiveOpFromLine(ln);
+        if (op) liveLastOp = op;
+      }
+      if (liveLineBuf.length > 65536) liveLineBuf = liveLineBuf.slice(-4096);
+    });
+    child.stderr.on('data', (chunk) => {
+      lastOutputAt = Date.now();
+      stallExtendedForCurrentGap = false;
+      errCol.push(chunk);
+      resetStallTimer();
+    });
 
     child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
-      if (stallTimer) clearTimeout(stallTimer);
+      clearAllTimers();
       const stderr = errCol.finish();
-      resolve({ status: -1, signal: null, pid: child.pid ?? null, stdout: outCol.finish(), stderr: `${stderr}\n${err.message}`.trim(), timedOut, stalled });
+      resolve({ status: -1, signal: null, pid: child.pid ?? null, stdout: outCol.finish(), stderr: `${stderr}\n${err.message}`.trim(), timedOut, stalled, graceExtended: graceUsed, stallGraceExtended: stallGraceExtendedEver });
     });
 
     child.on('close', (code, signal) => {
-      if (timer) clearTimeout(timer);
-      if (stallTimer) clearTimeout(stallTimer);
-      resolve({ status: code ?? -1, signal: signal ?? null, pid: child.pid ?? null, stdout: outCol.finish(), stderr: errCol.finish(), timedOut, stalled });
+      clearAllTimers();
+      resolve({ status: code ?? -1, signal: signal ?? null, pid: child.pid ?? null, stdout: outCol.finish(), stderr: errCol.finish(), timedOut, stalled, graceExtended: graceUsed, stallGraceExtended: stallGraceExtendedEver });
     });
   });
 }
@@ -318,26 +541,32 @@ function commitBatchCheckpoint(worktreeDir, taskId, agentId, label, changedFiles
   const files = Array.from(new Set((changedFiles || []).filter(Boolean)));
   if (files.length === 0) {
     const head = runGit(worktreeDir, ['rev-parse', 'HEAD']);
-    return { committed: false, sha: head.ok ? head.stdout : null };
+    return { ok: true, committed: false, sha: head.ok ? head.stdout : null };
   }
   const st = runGit(worktreeDir, ['status', '--porcelain', '--', ...files], { trim: false });
-  if (!st.ok || !st.stdout.trim()) {
+  if (!st.ok) {
     const head = runGit(worktreeDir, ['rev-parse', 'HEAD']);
-    return { committed: false, sha: head.ok ? head.stdout : null, ...(st.ok ? {} : { error: st.stderr || 'git status failed' }) };
+    return { ok: false, committed: false, sha: head.ok ? head.stdout : null, error: st.stderr || 'git status failed' };
+  }
+  if (!st.stdout.trim()) {
+    const head = runGit(worktreeDir, ['rev-parse', 'HEAD']);
+    return { ok: true, committed: false, sha: head.ok ? head.stdout : null };
   }
   const addRes = runGit(worktreeDir, ['add', '-A', '--', ...files]);
   if (!addRes.ok) {
     const head = runGit(worktreeDir, ['rev-parse', 'HEAD']);
-    return { committed: false, sha: head.ok ? head.stdout : null, error: addRes.stderr || addRes.stdout };
+    return { ok: false, committed: false, sha: head.ok ? head.stdout : null, error: addRes.stderr || addRes.stdout };
   }
   const commitRes = runGit(worktreeDir, [
     '-c', 'user.name=opencode-duo',
     '-c', 'user.email=duo@local',
+    '-c', 'commit.gpgsign=false',
     'commit', '--no-verify',
     '-m', `duo(${taskId}/${agentId}): checkpoint ${label}`,
   ]);
   const head = runGit(worktreeDir, ['rev-parse', 'HEAD']);
   return {
+    ok: commitRes.ok,
     committed: commitRes.ok,
     sha: head.ok ? head.stdout : null,
     ...(commitRes.ok ? {} : { error: commitRes.stderr || commitRes.stdout }),
@@ -451,6 +680,30 @@ function runCodeQualityGuards({ worktreeDir, ownership, agentId, changedFiles, b
     }
   }
   return { ok: true };
+}
+
+function buildBoundedDeltaContext(worktreeDir, baseRef, relFiles = [], maxChars = 2400) {
+  if (!worktreeDir || !baseRef) return '';
+  try {
+    const safeFiles = (Array.isArray(relFiles) ? relFiles : [])
+      .map((f) => String(f || '').trim())
+      .filter((f) => f && !f.startsWith('-') && !f.includes('\0'));
+    const pathArgs = safeFiles.length > 0 ? ['--', ...safeFiles] : [];
+    const statRes = runGit(worktreeDir, ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--stat', baseRef, ...pathArgs]);
+    const diffRes = runGit(worktreeDir, ['--no-pager', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U2', baseRef, ...pathArgs]);
+    const statTxt = statRes.ok ? redactSecrets(String(statRes.stdout || '').trim()) : '';
+    let diffTxt = diffRes.ok ? redactSecrets(String(diffRes.stdout || '').trim()) : '';
+    if (!statTxt && !diffTxt) return '';
+    if (diffTxt.length > maxChars) {
+      diffTxt = `${diffTxt.slice(0, maxChars)}\n... [delta truncated to ${maxChars} chars]`;
+    }
+    const parts = ['\n## Delta Context (Changed Since Checkpoint)'];
+    if (statTxt) parts.push('```text', statTxt.slice(0, 800), '```');
+    if (diffTxt) parts.push('```diff', diffTxt, '```');
+    return `${parts.join('\n')}\n`;
+  } catch {
+    return '';
+  }
 }
 
 function publishPeerContext(taskDir, agentId, worktreeDir, baseCommit, audit, summary) {
@@ -808,7 +1061,82 @@ async function runAgentLane({
       return { agent_id: agentId, status: 'AUDIT_ERROR', exitCode: 1, error: reason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
     };
 
+    const evaluateSmartTimeoutReset = ({
+      worktreeDir,
+      checkpointSha,
+      audit,
+      deltaFiles = null,
+      batchDir,
+      stepTag,
+      editableFiles,
+      category,
+      syntaxCheck = true,
+    }) => {
+      if (!CHECKPOINT_RESET_CATEGORIES.has(category)) {
+        return { reset: false, preserved: false, preservedFiles: [], patchFile: null, archivedUntrackedDir: null, warnings: [], error: null };
+      }
+      const isSmartCat = SMART_PRESERVE_CATEGORIES.has(category);
+      const cleanOwnership = audit.ownership_violations.length === 0 && audit.frozen_violations.length === 0;
+      let candidateFiles = Array.isArray(deltaFiles) ? deltaFiles : (Array.isArray(audit.valid_changes) ? audit.valid_changes : []);
+
+      // When a timeout/stall attempt makes 0 new edits, never wipe previously preserved uncommitted valid edits
+      // above checkpointSha, and avoid no-op resets / checkpoint_resets inflation on clean worktrees.
+      if (isSmartCat && cleanOwnership && candidateFiles.length === 0 && Array.isArray(deltaFiles)) {
+        const uncommAudit = auditWorktreeChanges(worktreeDir, checkpointSha, editableFiles, frozenFiles);
+        if (!auditErrorOf(uncommAudit) && uncommAudit.ownership_violations.length === 0 && uncommAudit.frozen_violations.length === 0) {
+          const uncommValid = Array.isArray(uncommAudit.valid_changes) ? uncommAudit.valid_changes : [];
+          if (uncommValid.length === 0) {
+            return {
+              reset: false,
+              preserved: false,
+              preservedFiles: [],
+              patchFile: null,
+              archivedUntrackedDir: null,
+              warnings: [],
+              error: null,
+            };
+          }
+          candidateFiles = uncommValid;
+        }
+      }
+
+      const canSmartPreserve = isSmartCat && cleanOwnership && candidateFiles.length > 0;
+
+      if (canSmartPreserve) {
+        const syn = syntaxCheck
+          ? runFastSyntaxCheck(worktreeDir, candidateFiles)
+          : { ok: true, checked: [], errors: [] };
+        if (syn.ok) {
+          return {
+            reset: false,
+            preserved: true,
+            preservedFiles: [...candidateFiles],
+            syntaxChecked: syn.checked,
+            patchFile: null,
+            archivedUntrackedDir: null,
+            warnings: [],
+            error: null,
+          };
+        }
+        const resetRes = resetWorktreeToCheckpoint(worktreeDir, checkpointSha, audit.valid_changes, batchDir, stepTag, editableFiles);
+        const synWarn = `Smart timeout preservation rejected due to syntax error(s): ${syn.errors.map((e) => `${e.file}: ${e.message}`).join(' | ')}`;
+        return {
+          ...resetRes,
+          preserved: false,
+          preservedFiles: [],
+          warnings: [...(resetRes.warnings || []), synWarn],
+        };
+      }
+
+      const resetRes = resetWorktreeToCheckpoint(worktreeDir, checkpointSha, audit.valid_changes, batchDir, stepTag, editableFiles);
+      return { ...resetRes, preserved: false, preservedFiles: [] };
+    };
+
     const buildPostResetRecoveryText = (baseMd, resetInfo, checkpointSha) => {
+      if (resetInfo?.preserved) {
+        const preservedList = (resetInfo.preservedFiles || []).map((f) => `\`${f}\``).join(', ');
+        return `${baseMd}\n\n> **SMART TIMEOUT PRESERVATION NOTICE (v3.6.0):** Valid edits (${preservedList}) passed allowlist and syntax checks and were **PRESERVED** on disk (no checkpoint reset). Inspect \`git status\` and \`git diff\`, verify and finish ONLY remaining gaps or self-tests — do **NOT** rewrite valid files from scratch.\n`;
+      }
       if (!resetInfo?.reset) return baseMd;
       const adjusted = baseMd
         .replace(/preserve\s+partial\s+edits/gi, 'start cleanly from the last committed checkpoint (failed attempt edits were reset)')
@@ -835,21 +1163,64 @@ async function runAgentLane({
       ? ` Optional fast tooling: use \`node "${agyFastCli}" --cli search|outline|check\` for batched read-only searches, outlines, and self-tests (strictly respect your immutable Editable Allowlist).`
       : '';
 
+    const resolvePakaiIndex = (cwd) => {
+      if (process.env.PAKAI_INDEX) {
+        const envPath = path.resolve(process.env.PAKAI_INDEX);
+        if (fs.existsSync(envPath)) return envPath;
+      }
+      if (cwd) {
+        const wsPath = path.join(cwd, '.agents', 'library', 'INDEX.md');
+        if (fs.existsSync(wsPath)) return wsPath;
+      }
+      const homeDir = process.env.USERPROFILE || process.env.HOME || '';
+      if (homeDir) {
+        const centralPath = path.join(homeDir, '.gemini', 'antigravity', 'scratch', 'antigravity-unified-extensions', '.agents', 'library', 'INDEX.md');
+        if (fs.existsSync(centralPath)) return centralPath;
+      }
+      return null;
+    };
+    const pakaiIndex = resolvePakaiIndex(repoCwd);
+    const pakaiHint = pakaiIndex
+      ? ` Optional /pakai Sistem pack (decoupled, lazy-load, read-only): check only relevant §1 Sistem Active entry in "${pakaiIndex}" (e.g. rule:coding-discipline, skill:tdd, skill:diagnosing-bugs); respect allowlist and Frozen Files; skip DS pack, agent:*, mcp:*, and Rejected.`
+      : '';
+
     const buildBatchInstruction = (batch, mode, hasProgressFile) => {
       const allowSummary = editableFiles.join(', ');
       const batchFocus = isMultiBatch
         ? ` SUB-BATCH ${batch.index}/${totalBatches} (${batch.id}, same iteration — NOT rework/replan). Focus ONLY on these files in this step: [${batch.editable_files.join(', ')}]. Keep any previously completed files in this lane intact without redoing them.`
         : '';
       const progressRef = hasProgressFile ? ` Read ${batchProgressAbs} for completed batch context.` : '';
+      const isolationRule = ` NEVER read, list, or search other directories under .duo-loop/ outside ${taskDir}.`;
+      const contextDiet = ' Context discipline: interfaces.md already defines frozen/shared contracts — read only your batch allowlist files and targeted sections (use outline/ranged reads for large files >250 lines) before editing; start writing promptly without bulk-reading large frozen files.';
       let msg;
       if (mode === 'repair') {
-        msg = `REPAIR ${batch.repair_count}/${maxRepairPerBatch} for ${taskId} / ${agentId} (iter ${nextIter}) on SAME active model (${currentModel}).${batchFocus} Read the attached repair report and fix ONLY the reported gate/test failure while preserving valid completed changes. Immutable Editable Allowlist (ONLY edit these exact files): [${allowSummary}].${agyFastHint} Report concisely.`;
+        msg = `REPAIR ${batch.repair_count}/${maxRepairPerBatch} for ${taskId} / ${agentId} (iter ${nextIter}) on SAME active model (${currentModel}).${batchFocus} Read ONLY the attached repair report (includes bounded git delta) and targeted failing lines; do not re-read unchanged files. Fix ONLY the reported gate/test failure while preserving valid completed changes. Immutable Editable Allowlist (ONLY edit these exact files): [${allowSummary}].${isolationRule}${agyFastHint}${pakaiHint} Report concisely.`;
+      } else if (mode === 'recovery_preserved') {
+        msg = `SMART TIMEOUT RECOVERY for ${taskId} / ${agentId} (iter ${nextIter}).${batchFocus}${progressRef} Valid edits from the timed-out attempt passed syntax checks and were PRESERVED on disk. Read the attached recovery.md and ${fs.existsSync(interfacesPath) ? interfacesPath : handoffPath}, inspect the bounded git delta, verify & finish ONLY remaining work/self-tests without rewriting valid code from scratch. Immutable Editable Allowlist (ONLY edit these exact files): [${allowSummary}].${contextDiet}${isolationRule}${agyFastHint}${pakaiHint} Report concisely.`;
       } else if (mode === 'recovery') {
-        msg = `CONTEXT RECOVERY for ${taskId} / ${agentId} (iter ${nextIter}).${batchFocus}${progressRef} Read the attached recovery.md, spec.md, ownership.json, interfaces.md, and peer read-only context if present. Inspect git status and git diff in your worktree. Continue ONLY unfinished work from the current worktree state without reverting or redoing committed valid edits. Immutable Editable Allowlist (ONLY edit these exact files): [${allowSummary}].${agyFastHint} Run relevant self-tests and report concisely.`;
+        msg = `CONTEXT RECOVERY for ${taskId} / ${agentId} (iter ${nextIter}).${batchFocus}${progressRef} Read the attached recovery.md and ${fs.existsSync(interfacesPath) ? interfacesPath : handoffPath}. Inspect git status and git diff in your worktree. Continue ONLY unfinished work from the current worktree state without reverting or redoing committed valid edits. Immutable Editable Allowlist (ONLY edit these exact files): [${allowSummary}].${contextDiet}${isolationRule}${agyFastHint}${pakaiHint} Run relevant self-tests and report concisely.`;
       } else {
-        msg = `SWARM LANE ${agentId} for ${taskId} (iter ${nextIter}).${batchFocus}${progressRef} Read the attached handoff.md, ${specPath}, ${ownershipPath}${fs.existsSync(interfacesPath) ? `, and ${interfacesPath}` : ''}. You may READ all non-secret source files${fs.existsSync(peerContextPath) ? ` and peer context ${peerContextPath}` : ''}. You may ONLY edit/create/delete these exact files: [${allowSummary}]. All other files and Frozen Files are strictly READ-ONLY.${agyFastHint} Run relevant self-tests and report concisely.`;
+        const deltaHint = isMultiBatch && batch.index > 1 ? ' Focus on the progress file delta; do not re-read completed batch files unless an interface changed.' : '';
+        msg = `SWARM LANE ${agentId} for ${taskId} (iter ${nextIter}).${batchFocus}${progressRef} Read the attached handoff.md${fs.existsSync(interfacesPath) ? ` and ${interfacesPath}` : ''} (spec.md is optional reference only). You may READ non-secret source files${fs.existsSync(peerContextPath) ? ` and peer context ${peerContextPath}` : ''}. You may ONLY edit/create/delete these exact files: [${allowSummary}]. All other files and Frozen Files are strictly READ-ONLY.${contextDiet}${deltaHint}${isolationRule}${agyFastHint}${pakaiHint} Run relevant self-tests and report concisely.`;
       }
       return msg.replace(/[\r\n\0]+/g, ' ');
+    };
+
+    const makeHeartbeatHandler = (phaseLabel) => ({ event, lastOp: liveOp, elapsedSec, graceExtended, graceSec: softGraceSec, stallGraceExtended, extendMs }) => {
+      const opText = liveOp || lastOp || `${phaseLabel} (${elapsedSec}s)`;
+      if (liveOp) lastOp = liveOp;
+      const stallSec = event === 'STALL_GRACE' ? Math.max(0, Math.round((extendMs || 0) / 1000)) : null;
+      const extraSec = event === 'SOFT_GRACE' ? Math.max(0, Math.round(Number(softGraceSec ?? DEFAULT_SOFT_GRACE_SEC))) : null;
+      persist({
+        last_operation: opText,
+        heartbeat_at: new Date().toISOString(),
+        grace_extended: Boolean(graceExtended),
+        ...(extraSec !== null ? { grace_extra_sec: extraSec } : {}),
+        ...(stallGraceExtended ? { stall_grace_extended: true } : {}),
+        ...(stallSec !== null ? { stall_grace_sec: stallSec } : {}),
+        ...(event === 'SOFT_GRACE' ? { last_reason: `Active-tool soft grace (+${extraSec}s) granted during ${phaseLabel}` } : {}),
+        ...(event === 'STALL_GRACE' ? { last_reason: `In-flight silent work stall grace (+${stallSec}s) granted during ${phaseLabel}` } : {}),
+      });
     };
 
     const doneInitially = batchPlan.filter((b) => b.status === 'DONE').length;
@@ -924,6 +1295,7 @@ async function runAgentLane({
         ? path.resolve(repoCwd, agentState.recovery_file)
         : (isMultiBatch && fs.existsSync(batchProgressAbs) && !currentSessionId ? batchProgressAbs : handoffPath);
       let promptMode = hasResumeRecovery ? 'recovery' : 'normal';
+      let preservedDeltaFiles = [];
       let retryUsedForCurrentModel = false;
       let stepCount = 0;
       let batchCompleted = false;
@@ -951,6 +1323,37 @@ async function runAgentLane({
         if (preAuditErr) return failOnAuditError(preAuditErr, `${batch.id}-pre`);
         const preAttemptSnap = snapshotWorktreeFiles(worktreeDir, preAttemptAudit.changed_files);
 
+        // Pre-spawn guard: fail fast if active model is still inside an explicit FREE_QUOTA_EXHAUSTED cooldown.
+        const liveReg = readModelRegistry(taskDir);
+        const activeCd = liveReg?.cooldowns?.[currentModel];
+        const cdUntilMs = activeCd?.cooldown_until ? Date.parse(activeCd.cooldown_until) : NaN;
+        if (!forceOverride && activeCd?.category === 'FREE_QUOTA_EXHAUSTED' && Number.isFinite(cdUntilMs) && cdUntilMs > Date.now()) {
+          const remMin = Math.max(1, Math.round((cdUntilMs - Date.now()) / 60_000));
+          const cdReason = `Active model ${currentModel} is in shared FREE_QUOTA_EXHAUSTED cooldown (~${remMin}m remaining until ${activeCd.cooldown_until}).`;
+          batch.status = 'FAILED';
+          appendModelSwitchLog(agentDir, {
+            state: FAILOVER_STATES.STOP_ESCALATION,
+            event: 'FREE_QUOTA_COOLDOWN_SKIP',
+            from: currentModel,
+            to: 'stop',
+            category: 'FREE_QUOTA_EXHAUSTED',
+            reason: cdReason,
+          });
+          persist({
+            status: 'STOP_ESCALATION',
+            failover_state: FAILOVER_STATES.STOP_ESCALATION,
+            active_model: currentModel,
+            batch_plan: batchPlan,
+            last_error: cdReason,
+            last_category: 'FREE_QUOTA_EXHAUSTED',
+            last_reason: cdReason,
+            retry_after_ms: Math.max(0, cdUntilMs - Date.now()),
+            reset_at: activeCd.cooldown_until,
+            finished_at: new Date().toISOString(),
+          });
+          return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: cdReason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
+        }
+
         const args = [
           'run',
           '--standalone',
@@ -962,7 +1365,10 @@ async function runAgentLane({
           buildBatchInstruction(batch, promptMode, isMultiBatch && fs.existsSync(batchProgressAbs)),
         ];
 
-        const res = await spawnBinaryAsync(opencodePath, args, worktreeDir, timeoutSec, stallTimeoutSec);
+        const res = await spawnBinaryAsync(opencodePath, args, worktreeDir, timeoutSec, stallTimeoutSec, {
+          env: buildWorktreeShellEnv(repoCwd, worktreeDir),
+          onHeartbeat: makeHeartbeatHandler(batch.id),
+        });
         await ensureProcessDead(res.pid);
         recordUsage(res.stdout);
 
@@ -1020,7 +1426,7 @@ async function runAgentLane({
               { model: currentModel, batch: batch.id, status, category: status, reason, changed_files: audit.changed_files, at: new Date().toISOString() },
             ],
           });
-          return { agent_id: agentId, status, exitCode: 3, error: reason, state: agentState };
+          return { agent_id: agentId, status, exitCode: 3, error: reason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
         }
 
         const cls = classifyAttemptFailure({
@@ -1056,14 +1462,15 @@ async function runAgentLane({
                   { model: currentModel, batch: batch.id, status: failStatus, category, repair_exhausted: true, repair_count: batch.repair_count, reason, at: new Date().toISOString() },
                 ],
               });
-              return { stop: true, result: { agent_id: agentId, status: failStatus, exitCode: 1, error: reason, repair_exhausted: true, state: agentState } };
+              return { stop: true, result: { agent_id: agentId, status: failStatus, exitCode: 1, error: reason, repair_exhausted: true, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost } };
             }
             batch.repair_count += 1;
             totalRepairs += 1;
             const repairPath = path.join(batchDir, `repair-${batch.repair_count}.md`);
+            const deltaSection = buildBoundedDeltaContext(worktreeDir, lastCheckpointSha || baseCommit, batch.editable_files);
             fs.writeFileSync(
               repairPath,
-              `# Repair Attempt ${batch.repair_count}/${maxRepairPerBatch} (${batch.id})\n\n- **Status:** \`${failStatus}\`\n- **Active Model:** \`${currentModel}\` (NO model switch)\n- **Editable Allowlist:** ${editableFiles.map((f) => `\`${f}\``).join(', ')}\n\n## Failure Details\n${reason}\n\nFix ONLY the reported failure without reverting or duplicating valid completed changes.\n`,
+              `# Repair Attempt ${batch.repair_count}/${maxRepairPerBatch} (${batch.id})\n\n- **Status:** \`${failStatus}\`\n- **Active Model:** \`${currentModel}\` (NO model switch)\n- **Editable Allowlist:** ${editableFiles.map((f) => `\`${f}\``).join(', ')}\n\n## Failure Details\n${reason}\n${deltaSection}\nFix ONLY the reported failure without reverting or duplicating valid completed changes.\n`,
               'utf8'
             );
             currentSessionId = parsed.sessionId || currentSessionId;
@@ -1088,11 +1495,15 @@ async function runAgentLane({
 
           const postAttemptSnap = snapshotWorktreeFiles(worktreeDir, audit.changed_files);
           const attemptDeltaFiles = diffWorktreeSnapshots(preAttemptSnap, postAttemptSnap);
+          const effectiveChangedFiles =
+            attemptDeltaFiles.length > 0
+              ? attemptDeltaFiles
+              : (promptMode === 'recovery_preserved' && preservedDeltaFiles.length > 0 ? preservedDeltaFiles : attemptDeltaFiles);
           const contract = validateCompletionContract({
             status: res.status,
             timedOut: res.timedOut,
             stalled: res.stalled,
-            changedFiles: attemptDeltaFiles,
+            changedFiles: effectiveChangedFiles,
             allowNoChange: Boolean(allowNoChange),
           });
           if (!contract.complete) {
@@ -1120,7 +1531,7 @@ async function runAgentLane({
 
           // Optional per-batch self-test (only if explicitly defined on this batch)
           if (batch.self_test_cmd && batch.self_test_cmd.trim()) {
-            const btRes = await spawnShellCommandAsync(batch.self_test_cmd.trim(), worktreeDir, timeoutSec);
+            const btRes = await spawnShellCommandAsync(batch.self_test_cmd.trim(), worktreeDir, timeoutSec, repoCwd);
             const btLog = path.join(batchDir, 'self-test.log');
             fs.writeFileSync(btLog, redactSecrets(`${btRes.stdout}${btRes.stderr ? `\n--- STDERR ---\n${btRes.stderr}` : ''}\n`), 'utf8');
             if (btRes.timedOut || btRes.status !== 0) {
@@ -1136,7 +1547,21 @@ async function runAgentLane({
 
           // Commit isolated worktree batch checkpoint (v3.5.0)!
           const ckpt = commitBatchCheckpoint(worktreeDir, taskId, agentId, batch.id, audit.valid_changes);
+          if (ckpt.ok === false) {
+            const ckptReason = `Failed to commit worktree batch checkpoint (${batch.id}): ${ckpt.error || 'git commit failed'}`;
+            batch.status = 'FAILED';
+            persist({
+              status: 'CHECKPOINT_ERROR',
+              batch_plan: batchPlan,
+              last_error: ckptReason,
+              last_category: 'CHECKPOINT_ERROR',
+              last_reason: ckptReason,
+              finished_at: new Date().toISOString(),
+            });
+            return { agent_id: agentId, status: 'CHECKPOINT_ERROR', exitCode: 1, error: ckptReason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
+          }
           if (ckpt.sha) lastCheckpointSha = ckpt.sha;
+          preservedDeltaFiles = [];
 
           // Mark batch DONE inside the same iteration (keep worktree & session_id intact!).
           currentSessionId = parsed.sessionId || currentSessionId;
@@ -1231,7 +1656,7 @@ async function runAgentLane({
               { model: currentModel, batch: batch.id, status: 'EXEC_ERROR', category: cls.category, reason: cls.reason, at: new Date().toISOString() },
             ],
           });
-          return { agent_id: agentId, status: 'EXEC_ERROR', exitCode: res.status > 0 ? res.status : 1, error: cls.reason, state: agentState };
+          return { agent_id: agentId, status: 'EXEC_ERROR', exitCode: res.status > 0 ? res.status : 1, error: cls.reason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
         }
 
         // Global authentication failure: STOP immediately, do NOT cycle the 9-model queue!
@@ -1261,7 +1686,44 @@ async function runAgentLane({
               { model: currentModel, batch: batch.id, status: 'STOP_ESCALATION', category: cls.category, reason: cls.reason, at: new Date().toISOString() },
             ],
           });
-          return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: cls.reason, state: agentState };
+          return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: cls.reason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
+        }
+
+        // Fail-fast on shared free-tier quota exhaustion (retryAfterMs > 60s): 0 retries, 0 wasted switches!
+        if (cls.freeQuotaExhausted || cls.category === 'FREE_QUOTA_EXHAUSTED') {
+          await markSharedFreeModelsCooldown(taskDir, {
+            failedModel: currentModel,
+            rawRetryAfterMs: cls.rawRetryAfterMs,
+            reason: cls.reason,
+          });
+          batch.status = 'FAILED';
+          appendModelSwitchLog(agentDir, {
+            state: FAILOVER_STATES.STOP_ESCALATION,
+            event: 'FREE_QUOTA_EXHAUSTED',
+            from: currentModel,
+            to: 'stop',
+            category: 'FREE_QUOTA_EXHAUSTED',
+            reason: cls.reason,
+          });
+          persist({
+            status: 'STOP_ESCALATION',
+            failover_state: FAILOVER_STATES.STOP_ESCALATION,
+            active_model: currentModel,
+            batch_plan: batchPlan,
+            changed_files: audit.changed_files,
+            last_operation: lastOp,
+            last_error: cls.reason,
+            last_category: 'FREE_QUOTA_EXHAUSTED',
+            last_reason: cls.reason,
+            retry_after_ms: cls.rawRetryAfterMs || null,
+            reset_at: cls.resetAt || null,
+            finished_at: new Date().toISOString(),
+            history: [
+              ...agentState.history,
+              { model: currentModel, batch: batch.id, status: 'FREE_QUOTA_EXHAUSTED', category: 'FREE_QUOTA_EXHAUSTED', retry_after_ms: cls.rawRetryAfterMs || null, reset_at: cls.resetAt || null, reason: cls.reason, at: new Date().toISOString() },
+            ],
+          });
+          return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: cls.reason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
         }
 
         // Bounded 1x retry on active model (TIMEOUT/STALL_TIMEOUT have maxRetries = 0)
@@ -1326,18 +1788,27 @@ async function runAgentLane({
               { model: currentModel, batch: batch.id, status: 'MODEL_SWITCH_LIMIT_REACHED', category: cls.category, model_switches: batch.model_switches, reason: switchCapReason, at: new Date().toISOString() },
             ],
           });
-          return { agent_id: agentId, status: 'MODEL_SWITCH_LIMIT_REACHED', exitCode: 43, error: switchCapReason, state: agentState };
+          return { agent_id: agentId, status: 'MODEL_SWITCH_LIMIT_REACHED', exitCode: 43, error: switchCapReason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
         }
 
         fs.writeFileSync(path.join(batchDir, `exec-report-${attemptSeq}.jsonl`), redactSecrets(res.stdout), 'utf8');
         fs.writeFileSync(path.join(batchDir, `exec-stderr-${attemptSeq}.log`), redactSecrets(res.stderr), 'utf8');
 
-        // v3.5.0: reset uncommitted partial changes back to last committed checkpoint on timeout/stall/404!
-        let resetInfo = { reset: false, patchFile: null, archivedUntrackedDir: null, warnings: [], error: null };
-        if (CHECKPOINT_RESET_CATEGORIES.has(cls.category)) {
-          resetInfo = resetWorktreeToCheckpoint(worktreeDir, lastCheckpointSha, audit.valid_changes, batchDir, String(attemptSeq), editableFiles);
-          if (resetInfo.reset) totalCheckpointResets += 1;
-        }
+        // v3.6.0: Smart Timeout Preservation — preserve ONLY valid new attempt edits that pass syntax/allowlist checks; reset otherwise!
+        const timeoutDeltaFiles = diffWorktreeSnapshots(preAttemptSnap, snapshotWorktreeFiles(worktreeDir, audit.changed_files));
+        const resetInfo = evaluateSmartTimeoutReset({
+          worktreeDir,
+          checkpointSha: lastCheckpointSha,
+          audit,
+          deltaFiles: timeoutDeltaFiles,
+          batchDir,
+          stepTag: String(attemptSeq),
+          editableFiles,
+          category: cls.category,
+          syntaxCheck,
+        });
+        if (resetInfo.reset) totalCheckpointResets += 1;
+        preservedDeltaFiles = resetInfo.preserved ? [...resetInfo.preservedFiles] : [];
 
         // F-22: re-snapshot git status/diff/audit AFTER reset so recovery.md matches actual worktree state!
         let recoveryAudit = audit;
@@ -1391,11 +1862,11 @@ async function runAgentLane({
           branch: branchName,
           editableFiles,
           frozenFiles,
-          handoffPath: path.relative(repoCwd, handoffPath).replace(/\\/g, '/'),
-          specPath: `.duo-loop/${taskId}/spec.md`,
-          ownershipPath: `.duo-loop/${taskId}/ownership.json`,
-          interfacesPath: fs.existsSync(interfacesPath) ? `.duo-loop/${taskId}/interfaces.md` : null,
-          peerContextPath: fs.existsSync(peerContextPath) ? `.duo-loop/${taskId}/runner/peer-context-${peerIdOf(agentId)}.md` : null,
+          handoffPath,
+          specPath: path.join(taskDir, 'spec.md'),
+          ownershipPath: path.join(taskDir, 'ownership.json'),
+          interfacesPath: fs.existsSync(interfacesPath) ? interfacesPath : null,
+          peerContextPath: fs.existsSync(peerContextPath) ? peerContextPath : null,
           gitStatusShort: gitStatusRes.ok ? gitStatusRes.stdout : '',
           gitDiffStat: gitDiffStatRes.ok ? gitDiffStatRes.stdout : '',
           changedFiles: recoveryAudit.changed_files,
@@ -1407,7 +1878,7 @@ async function runAgentLane({
         const warnText = resetInfo.warnings?.length ? `\n- **Reset Warnings:** ${resetInfo.warnings.join(' | ')}` : '';
         const errText = resetInfo.error ? `\n- **Reset Error:** ${resetInfo.error}` : '';
         const extraBatchNote = (isMultiBatch ? `\n## Sub-Batch Context\n- **Active Batch:** \`${batch.id}\` (${batch.label})\n- **Batch Files:** ${batch.editable_files.map((f) => `\`${f}\``).join(', ')}\n- **Batch Progress File:** \`${batchProgressRel}\`\n` : '')
-          + `\n## Checkpoint Status (v3.5.0)\n- **Last Committed Checkpoint SHA:** \`${lastCheckpointSha}\`\n- **Reset Performed:** \`${resetInfo.reset}\`${resetInfo.patchFile ? `\n- **Saved Failed Patch:** \`${resetInfo.patchFile}\`` : ''}${resetInfo.archivedUntrackedDir ? `\n- **Archived Untracked Files:** \`${resetInfo.archivedUntrackedDir}\`` : ''}${errText}${warnText}\n- **Batch Model Switches:** \`${displayedSwitchNum}/${maxModelSwitchPerBatch}\`\n`;
+          + `\n## Checkpoint Status (v3.6.0)\n- **Last Committed Checkpoint SHA:** \`${lastCheckpointSha}\`\n- **Reset Performed:** \`${resetInfo.reset}\`\n- **Smart Timeout Preserved:** \`${Boolean(resetInfo.preserved)}\`${resetInfo.patchFile ? `\n- **Saved Failed Patch:** \`${resetInfo.patchFile}\`` : ''}${resetInfo.archivedUntrackedDir ? `\n- **Archived Untracked Files:** \`${resetInfo.archivedUntrackedDir}\`` : ''}${errText}${warnText}\n- **Batch Model Switches:** \`${displayedSwitchNum}/${maxModelSwitchPerBatch}\`\n`;
         fs.writeFileSync(recoveryPath, recoveryMd + extraBatchNote, 'utf8');
         if (isMultiBatch) {
           fs.writeFileSync(path.join(batchDir, 'recovery.md'), recoveryMd + extraBatchNote, 'utf8');
@@ -1430,7 +1901,7 @@ async function runAgentLane({
             failover_state: FAILOVER_STATES.STOP_ESCALATION,
             active_model: prevModel,
             batch_plan: batchPlan,
-            changed_files: audit.changed_files,
+            changed_files: recoveryAudit.changed_files,
             last_operation: lastOp,
             last_error: stopReason,
             last_category: cls.category,
@@ -1442,7 +1913,7 @@ async function runAgentLane({
               { model: prevModel, batch: batch.id, status: 'QUEUE_EXHAUSTED', category: cls.category, reason: stopReason, at: new Date().toISOString() },
             ],
           });
-          return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: stopReason, state: agentState };
+          return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: stopReason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
         }
 
         // Transition to FALLBACK_ACTIVE in the SAME lane, SAME worktree, SAME batch, SAME ownership!
@@ -1450,13 +1921,13 @@ async function runAgentLane({
         batch.model_switches += 1;
         usedFallback = true;
         currentModel = reservation.model;
-        currentSessionId = (cls.category === 'CONTEXT_OVERFLOW' || resetInfo.reset) ? null : (parsed.sessionId || currentSessionId);
+        currentSessionId = (cls.category === 'CONTEXT_OVERFLOW' || resetInfo.reset || resetInfo.preserved) ? null : (parsed.sessionId || currentSessionId);
         activePromptFile = recoveryPath;
-        promptMode = 'recovery';
+        promptMode = resetInfo.preserved ? 'recovery_preserved' : 'recovery';
         retryUsedForCurrentModel = false;
         batchSessionFallbackUsed = false;
 
-        const switchReason = `${prevModel} ${cls.category}${cls.maxRetries > 0 ? ' -> retry exhausted' : ''}${resetInfo.reset ? ' -> checkpoint reset' : ''} -> ${currentModel} activated (${batch.model_switches}/${maxModelSwitchPerBatch})`;
+        const switchReason = `${prevModel} ${cls.category}${cls.maxRetries > 0 ? ' -> retry exhausted' : ''}${resetInfo.preserved ? ' -> smart preserve valid edits' : (resetInfo.reset ? ' -> checkpoint reset' : '')} -> ${currentModel} activated (${batch.model_switches}/${maxModelSwitchPerBatch})`;
         appendModelSwitchLog(agentDir, {
           state: FAILOVER_STATES.FALLBACK_ACTIVE,
           event: 'FAILOVER_ACTIVATED',
@@ -1476,7 +1947,7 @@ async function runAgentLane({
           last_checkpoint_sha: lastCheckpointSha,
           batch_plan: batchPlan,
           session_id: currentSessionId,
-          changed_files: audit.changed_files,
+          changed_files: recoveryAudit.changed_files,
           last_operation: lastOp,
           last_category: cls.category,
           last_reason: switchReason,
@@ -1492,7 +1963,7 @@ async function runAgentLane({
         batch.status = 'FAILED';
         const limitReason = `${agentId} (${batch.id}) exceeded max fallback steps (${maxStepsAllowed})`;
         persist({ status: 'STOP_ESCALATION', failover_state: FAILOVER_STATES.STOP_ESCALATION, batch_plan: batchPlan, last_error: limitReason, finished_at: new Date().toISOString() });
-        return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: limitReason, state: agentState };
+        return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: limitReason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
       }
     }
 
@@ -1501,7 +1972,7 @@ async function runAgentLane({
     if (selfTestCmd && selfTestCmd.trim()) {
       const selfTestLogPath = path.join(iterDir, 'self-test.log');
       while (true) {
-        const stRes = await spawnShellCommandAsync(selfTestCmd.trim(), worktreeDir, timeoutSec);
+        const stRes = await spawnShellCommandAsync(selfTestCmd.trim(), worktreeDir, timeoutSec, repoCwd);
         const stCombined = redactSecrets(
           stRes.stderr
             ? `${stRes.stdout}${stRes.stdout && !stRes.stdout.endsWith('\n') ? '\n' : ''}\n--- STDERR ---\n${stRes.stderr}\n`
@@ -1565,9 +2036,10 @@ async function runAgentLane({
         const stHeaderReason = (!laneGuardOk && laneLastFailureNote)
           ? `Prior repair gate failed (${laneGuardFailureStatus || 'GUARD_ERROR'}): ${laneLastFailureNote}`
           : `Self-test ${stRes.timedOut ? 'timed out' : `exited ${stRes.status}`}`;
+        const stDeltaSection = buildBoundedDeltaContext(worktreeDir, lastCheckpointSha || baseCommit, editableFiles);
         fs.writeFileSync(
           stRepairPath,
-          `# Lane Self-Test Repair ${laneRepairAttempts}/${maxRepairPerBatch} (${agentId})\n\n- **Command:** \`${selfTestCmd.trim()}\` (exit \`${stRes.status}\`)\n- **Failure:** ${stHeaderReason}\n- **Active Model:** \`${currentModel}\` (NO model switch)\n- **Editable Allowlist:** ${editableFiles.map((f) => `\`${f}\``).join(', ')}\n${laneLastFailureNote ? `\n## Prior Gate Notice\n${laneLastFailureNote}\n` : ''}\n## Log Tail\n\`\`\`\n${String(stCombined || '').slice(-4000)}\n\`\`\`\n`,
+          `# Lane Self-Test Repair ${laneRepairAttempts}/${maxRepairPerBatch} (${agentId})\n\n- **Command:** \`${selfTestCmd.trim()}\` (exit \`${stRes.status}\`)\n- **Failure:** ${stHeaderReason}\n- **Active Model:** \`${currentModel}\` (NO model switch)\n- **Editable Allowlist:** ${editableFiles.map((f) => `\`${f}\``).join(', ')}\n${laneLastFailureNote ? `\n## Prior Gate Notice\n${laneLastFailureNote}\n` : ''}${stDeltaSection}\n## Log Tail\n\`\`\`\n${String(stCombined || '').slice(-4000)}\n\`\`\`\n`,
           'utf8'
         );
         persist({
@@ -1585,6 +2057,8 @@ async function runAgentLane({
 
         let activeRepairPrompt = stRepairPath;
         let laneRetryUsedForCurrentModel = false;
+        let laneSessionFallbackUsed = false;
+        let repPreservedDeltaFiles = [];
         let laneOpStep = 0;
         const maxLaneOpSteps = DEFAULT_MAX_FALLBACK_STEPS + 2;
         let repairAttemptDone = false;
@@ -1592,6 +2066,37 @@ async function runAgentLane({
         while (laneOpStep < maxLaneOpSteps) {
           const opBudgetStop = checkBudgetExhausted(`self-test-repair-${laneRepairAttempts}`);
           if (opBudgetStop) return opBudgetStop;
+
+          // Pre-spawn guard: fail fast if active model is still inside an explicit FREE_QUOTA_EXHAUSTED cooldown.
+          const liveRegRep = readModelRegistry(taskDir);
+          const activeCdRep = liveRegRep?.cooldowns?.[currentModel];
+          const cdUntilMsRep = activeCdRep?.cooldown_until ? Date.parse(activeCdRep.cooldown_until) : NaN;
+          if (!forceOverride && activeCdRep?.category === 'FREE_QUOTA_EXHAUSTED' && Number.isFinite(cdUntilMsRep) && cdUntilMsRep > Date.now()) {
+            const remMin = Math.max(1, Math.round((cdUntilMsRep - Date.now()) / 60_000));
+            const cdReason = `Active model ${currentModel} is in shared FREE_QUOTA_EXHAUSTED cooldown (~${remMin}m remaining until ${activeCdRep.cooldown_until}).`;
+            appendModelSwitchLog(agentDir, {
+              state: FAILOVER_STATES.STOP_ESCALATION,
+              event: 'FREE_QUOTA_COOLDOWN_SKIP',
+              from: currentModel,
+              to: 'stop',
+              category: 'FREE_QUOTA_EXHAUSTED',
+              reason: cdReason,
+            });
+            persist({
+              status: 'STOP_ESCALATION',
+              failover_state: FAILOVER_STATES.STOP_ESCALATION,
+              active_model: currentModel,
+              lane_repair_attempts: laneRepairAttempts,
+              lane_model_switches: laneModelSwitches,
+              last_error: cdReason,
+              last_category: 'FREE_QUOTA_EXHAUSTED',
+              last_reason: cdReason,
+              retry_after_ms: Math.max(0, cdUntilMsRep - Date.now()),
+              reset_at: activeCdRep.cooldown_until,
+              finished_at: new Date().toISOString(),
+            });
+            return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: cdReason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
+          }
 
           laneOpStep += 1;
           laneAttemptSeq += 1;
@@ -1611,7 +2116,10 @@ async function runAgentLane({
             '--file', activeRepairPrompt,
             `REPAIR LANE SELF-TEST ${laneRepairAttempts}/${maxRepairPerBatch} for ${taskId} / ${agentId} on SAME active model (${currentModel}). Fix ONLY the failing self-test/gate within your immutable Editable Allowlist: [${editableFiles.join(', ')}].`,
           ];
-          const repRes = await spawnBinaryAsync(opencodePath, repairArgs, worktreeDir, timeoutSec, stallTimeoutSec);
+          const repRes = await spawnBinaryAsync(opencodePath, repairArgs, worktreeDir, timeoutSec, stallTimeoutSec, {
+            env: buildWorktreeShellEnv(repoCwd, worktreeDir),
+            onHeartbeat: makeHeartbeatHandler(`self-test-repair-${laneRepairAttempts}`),
+          });
           await ensureProcessDead(repRes.pid);
           recordUsage(repRes.stdout);
 
@@ -1646,6 +2154,20 @@ async function runAgentLane({
           });
 
           if (repCls.failed) {
+            if (currentSessionId && !laneSessionFallbackUsed && isSessionResumeError(repRes.stdout, repRes.stderr, repParsed.errors)) {
+              laneSessionFallbackUsed = true;
+              appendModelSwitchLog(agentDir, {
+                state: FAILOVER_STATES.FALLBACK_ACTIVE,
+                event: 'SESSION_RESUME_FALLBACK',
+                from: currentModel,
+                to: currentModel,
+                category: 'SESSION_INCOMPATIBLE',
+                reason: `Resuming ${agentId} (self-test-repair-${laneRepairAttempts}) on ${currentModel} without --session`,
+              });
+              currentSessionId = null;
+              continue;
+            }
+
             // F-15(3): non-operational failures abort immediately instead of calling commitBatchCheckpoint!
             if (!repCls.operational) {
               persist({
@@ -1686,6 +2208,36 @@ async function runAgentLane({
                 last_error: repCls.reason,
                 last_category: repCls.category,
                 last_reason: repCls.reason,
+                finished_at: new Date().toISOString(),
+              });
+              return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: repCls.reason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
+            }
+
+            if (repCls.freeQuotaExhausted || repCls.category === 'FREE_QUOTA_EXHAUSTED') {
+              await markSharedFreeModelsCooldown(taskDir, {
+                failedModel: currentModel,
+                rawRetryAfterMs: repCls.rawRetryAfterMs,
+                reason: repCls.reason,
+              });
+              appendModelSwitchLog(agentDir, {
+                state: FAILOVER_STATES.STOP_ESCALATION,
+                event: 'FREE_QUOTA_EXHAUSTED',
+                from: currentModel,
+                to: 'stop',
+                category: 'FREE_QUOTA_EXHAUSTED',
+                reason: repCls.reason,
+              });
+              persist({
+                status: 'STOP_ESCALATION',
+                failover_state: FAILOVER_STATES.STOP_ESCALATION,
+                active_model: currentModel,
+                lane_repair_attempts: laneRepairAttempts,
+                lane_model_switches: laneModelSwitches,
+                last_error: repCls.reason,
+                last_category: 'FREE_QUOTA_EXHAUSTED',
+                last_reason: repCls.reason,
+                retry_after_ms: repCls.rawRetryAfterMs || null,
+                reset_at: repCls.resetAt || null,
                 finished_at: new Date().toISOString(),
               });
               return { agent_id: agentId, status: 'STOP_ESCALATION', exitCode: 43, error: repCls.reason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
@@ -1748,11 +2300,20 @@ async function runAgentLane({
               return { agent_id: agentId, status: 'MODEL_SWITCH_LIMIT_REACHED', exitCode: 43, error: switchCapReason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
             }
 
-            let resetInfo = { reset: false, patchFile: null, archivedUntrackedDir: null, warnings: [], error: null };
-            if (CHECKPOINT_RESET_CATEGORIES.has(repCls.category)) {
-              resetInfo = resetWorktreeToCheckpoint(worktreeDir, lastCheckpointSha, repAudit.valid_changes, iterDir, `st-${stSeq}`, editableFiles);
-              if (resetInfo.reset) totalCheckpointResets += 1;
-            }
+            const repTimeoutDelta = diffWorktreeSnapshots(preRepSnap, snapshotWorktreeFiles(worktreeDir, repAudit.changed_files));
+            const resetInfo = evaluateSmartTimeoutReset({
+              worktreeDir,
+              checkpointSha: lastCheckpointSha,
+              audit: repAudit,
+              deltaFiles: repTimeoutDelta,
+              batchDir: iterDir,
+              stepTag: `st-${stSeq}`,
+              editableFiles,
+              category: repCls.category,
+              syntaxCheck,
+            });
+            if (resetInfo.reset) totalCheckpointResets += 1;
+            repPreservedDeltaFiles = resetInfo.preserved ? [...resetInfo.preservedFiles] : [];
 
             let recoveryAudit = repAudit;
             if (resetInfo.reset) {
@@ -1788,11 +2349,11 @@ async function runAgentLane({
               branch: branchName,
               editableFiles,
               frozenFiles,
-              handoffPath: path.relative(repoCwd, stRepairPath).replace(/\\/g, '/'),
-              specPath: `.duo-loop/${taskId}/spec.md`,
-              ownershipPath: `.duo-loop/${taskId}/ownership.json`,
-              interfacesPath: fs.existsSync(interfacesPath) ? `.duo-loop/${taskId}/interfaces.md` : null,
-              peerContextPath: fs.existsSync(peerContextPath) ? `.duo-loop/${taskId}/runner/peer-context-${peerIdOf(agentId)}.md` : null,
+              handoffPath: stRepairPath,
+              specPath: path.join(taskDir, 'spec.md'),
+              ownershipPath: path.join(taskDir, 'ownership.json'),
+              interfacesPath: fs.existsSync(interfacesPath) ? interfacesPath : null,
+              peerContextPath: fs.existsSync(peerContextPath) ? peerContextPath : null,
               gitStatusShort: gitStatusRes.ok ? gitStatusRes.stdout : '',
               gitDiffStat: gitDiffStatRes.ok ? gitDiffStatRes.stdout : '',
               changedFiles: recoveryAudit.changed_files,
@@ -1803,7 +2364,7 @@ async function runAgentLane({
             const recoveryMd = buildPostResetRecoveryText(recoveryMdRaw, resetInfo, lastCheckpointSha);
             fs.writeFileSync(
               recoveryPath,
-              `${recoveryMd}\n## Self-Test Repair Context (v3.5.0)\n- **Command:** \`${selfTestCmd.trim()}\`\n- **Reset Performed:** \`${resetInfo.reset}\`\n- **Lane Model Switches:** \`${nextSwitchDisplay}/${maxModelSwitchPerBatch}\`\n`,
+              `${recoveryMd}\n## Self-Test Repair Context (v3.6.0)\n- **Command:** \`${selfTestCmd.trim()}\`\n- **Reset Performed:** \`${resetInfo.reset}\`\n- **Smart Timeout Preserved:** \`${Boolean(resetInfo.preserved)}\`\n- **Lane Model Switches:** \`${nextSwitchDisplay}/${maxModelSwitchPerBatch}\`\n`,
               'utf8'
             );
 
@@ -1834,11 +2395,12 @@ async function runAgentLane({
             }
 
             currentModel = reservation.model;
-            if (repCls.category === 'CONTEXT_OVERFLOW' || resetInfo.reset) currentSessionId = null;
+            if (repCls.category === 'CONTEXT_OVERFLOW' || resetInfo.reset || resetInfo.preserved) currentSessionId = null;
             usedFallback = true;
             totalFailovers += 1;
             laneModelSwitches += 1;
             laneRetryUsedForCurrentModel = false;
+            laneSessionFallbackUsed = false;
             activeRepairPrompt = recoveryPath;
             laneLastFailureNote = `Operational failover during self-test repair: ${prevM} (${repCls.category}) -> ${currentModel} (${laneModelSwitches}/${maxModelSwitchPerBatch})`;
             appendModelSwitchLog(agentDir, {
@@ -1870,14 +2432,15 @@ async function runAgentLane({
             continue;
           }
 
-          // F-15(5) + F-16: prose-only guard on self-test repair delta!
+          // F-15(5) + F-16: prose-only guard on self-test repair delta (honoring smart-preserved timeout edits)!
           const postRepSnap = snapshotWorktreeFiles(worktreeDir, repAudit.changed_files);
           const repDelta = diffWorktreeSnapshots(preRepSnap, postRepSnap);
+          const effectiveRepChanged = repDelta.length > 0 ? repDelta : repPreservedDeltaFiles;
           const repContract = validateCompletionContract({
             status: repRes.status,
             timedOut: repRes.timedOut,
             stalled: repRes.stalled,
-            changedFiles: repDelta,
+            changedFiles: effectiveRepChanged,
             allowNoChange: Boolean(allowNoChange),
           });
           if (!repContract.complete) {
@@ -1928,7 +2491,21 @@ async function runAgentLane({
           laneGuardFailureStatus = null;
           laneLastFailureNote = '';
           const repCkpt = commitBatchCheckpoint(worktreeDir, taskId, agentId, `self-test-repair-${laneRepairAttempts}`, repAudit.valid_changes);
+          if (repCkpt.ok === false) {
+            const ckptReason = `Failed to commit worktree self-test repair checkpoint (${laneRepairAttempts}): ${repCkpt.error || 'git commit failed'}`;
+            persist({
+              status: 'CHECKPOINT_ERROR',
+              lane_repair_attempts: laneRepairAttempts,
+              lane_model_switches: laneModelSwitches,
+              last_error: ckptReason,
+              last_category: 'CHECKPOINT_ERROR',
+              last_reason: ckptReason,
+              finished_at: new Date().toISOString(),
+            });
+            return { agent_id: agentId, status: 'CHECKPOINT_ERROR', exitCode: 1, error: ckptReason, state: agentState, usage_cost_usd: totalCostUsd, has_usage_cost: hasUsageCost };
+          }
           if (repCkpt.sha) lastCheckpointSha = repCkpt.sha;
+          repPreservedDeltaFiles = [];
           persist({
             lane_guard_ok: true,
             lane_guard_failure_status: null,

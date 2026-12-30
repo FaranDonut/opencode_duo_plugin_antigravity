@@ -1,13 +1,13 @@
 /**
  * failover_controller.mjs — Deterministic conditional failover controller for opencode-duo.
- * Strictly separates operational failures (eligible for bounded retry / MiMo fallback) from
+ * Strictly separates operational failures (eligible for bounded retry / fallback) from
  * quality/test/scope/user failures (never trigger model switching). Zero runtime dependencies.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_PRIMARY_MODEL = 'opencode/deepseek-v4.1-flash-free';
-export const DEFAULT_FALLBACK_MODEL = 'opencode/mimo-v2.6-flash-free';
+export const DEFAULT_FALLBACK_MODEL = 'opencode/muse-ember-1.1-free';
 
 export const FAILOVER_STATES = Object.freeze({
   PRIMARY_ACTIVE: 'PRIMARY_ACTIVE',
@@ -40,37 +40,66 @@ export function createInitialFailoverState(primaryModel, fallbackModel, gitCheck
   };
 }
 
-export function extractRetryAfterMs(text, defaultDelayMs = DEFAULT_RETRY_DELAY_MS, maxDelayMs = MAX_RETRY_DELAY_MS) {
+export function extractRawRetryAfterMs(text) {
   const hay = String(text || '');
-  const safeDefault = Number.isFinite(defaultDelayMs) && defaultDelayMs >= 0 ? defaultDelayMs : DEFAULT_RETRY_DELAY_MS;
-  const upper = Number.isFinite(maxDelayMs) && maxDelayMs >= 0 ? maxDelayMs : MAX_RETRY_DELAY_MS;
-  const lower = Math.min(MIN_RETRY_DELAY_MS, upper);
-  const clamp = (ms) => Math.min(upper, Math.max(lower, Math.round(ms)));
 
-  const httpDateMatch = hay.match(/retry[-_\s]*after\s*[:=]\s*([A-Za-z]{3},\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)/i);
+  const jsonMsMatch = hay.match(/(?:\\?["'])?(?:retryAfterMs|retry_after_ms)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(\d+(?:\.\d+)?)(?:\\?["'])?\b/i);
+  if (jsonMsMatch) {
+    const val = Number(jsonMsMatch[1]);
+    if (Number.isFinite(val) && val >= 0) return Math.round(val);
+  }
+
+  const httpDateMatch = hay.match(/(?:\\?["'])?retry[-_\s]*after(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?([A-Za-z]{3},\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)(?:\\?["'])?/i);
   if (httpDateMatch) {
     const targetMs = Date.parse(httpDateMatch[1]);
     if (Number.isFinite(targetMs)) {
-      return clamp(targetMs - Date.now());
+      return Math.max(0, Math.round(targetMs - Date.now()));
     }
   }
 
-  const msMatch = hay.match(/retry[-_\s]*(?:after|in)\s*[:=\s]+(\d+(?:\.\d+)?)\s*(?:ms|msec|msecs|millisecond|milliseconds)\b/i);
+  const msMatch = hay.match(/(?:\\?["'])?retry[-_\s]*(?:after|in)(?:\\?["'])?\s*[:=\s]+\s*(?:\\?["'])?(\d+(?:\.\d+)?)\s*(?:ms|msec|msecs|millisecond|milliseconds)\b/i);
   if (msMatch) {
-    return clamp(Number(msMatch[1]));
+    return Math.max(0, Math.round(Number(msMatch[1])));
   }
 
-  const minMatch = hay.match(/retry[-_\s]*(?:after|in)\s*[:=\s]+(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes)\b/i);
+  const hrMatch = hay.match(/(?:\\?["'])?retry[-_\s]*(?:after|in)(?:\\?["'])?\s*[:=\s]+\s*(?:\\?["'])?(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)\b/i);
+  if (hrMatch) {
+    return Math.max(0, Math.round(Number(hrMatch[1]) * 60 * 60 * 1000));
+  }
+
+  const minMatch = hay.match(/(?:\\?["'])?retry[-_\s]*(?:after|in)(?:\\?["'])?\s*[:=\s]+\s*(?:\\?["'])?(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes)\b/i);
   if (minMatch) {
-    return clamp(Number(minMatch[1]) * 60 * 1000);
+    return Math.max(0, Math.round(Number(minMatch[1]) * 60 * 1000));
   }
 
-  const secMatch = hay.match(/retry[-_\s]*(?:after|in)\s*[:=\s]+(\d+(?:\.\d+)?)(?:\s*(?:s|sec|secs|second|seconds)\b|(?![A-Za-z]))/i);
+  const secMatch = hay.match(/(?:\\?["'])?retry[-_\s]*(?:after|in)(?:\\?["'])?\s*[:=\s]+\s*(?:\\?["'])?(\d+(?:\.\d+)?)(?:\s*(?:s|sec|secs|second|seconds)\b|(?:\\?["'])?(?![A-Za-z]))/i);
   if (secMatch) {
-    return clamp(Number(secMatch[1]) * 1000);
+    return Math.max(0, Math.round(Number(secMatch[1]) * 1000));
   }
 
-  return safeDefault;
+  return null;
+}
+
+export function extractRetryAfterMs(text, defaultDelayMs = DEFAULT_RETRY_DELAY_MS, maxDelayMs = MAX_RETRY_DELAY_MS) {
+  const safeDefault = Number.isFinite(defaultDelayMs) && defaultDelayMs >= 0 ? defaultDelayMs : DEFAULT_RETRY_DELAY_MS;
+  const upper = Number.isFinite(maxDelayMs) && maxDelayMs >= 0 ? maxDelayMs : MAX_RETRY_DELAY_MS;
+  const lower = Math.min(MIN_RETRY_DELAY_MS, upper);
+  const rawMs = extractRawRetryAfterMs(text);
+  if (rawMs === null) return safeDefault;
+  return Math.min(upper, Math.max(lower, Math.round(rawMs)));
+}
+
+const SHARED_FREE_QUOTA_RE = /FreeUsageLimitError|provider\.free-limit|Free usage limit reached/i;
+
+export function isSharedFreeQuotaError(text) {
+  return SHARED_FREE_QUOTA_RE.test(String(text || ''));
+}
+
+export function formatLocalResetClock(delayMs) {
+  const target = new Date(Date.now() + Math.max(0, Number(delayMs) || 0));
+  const hh = String(target.getHours()).padStart(2, '0');
+  const mm = String(target.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
 }
 
 function extractNonTextStdoutTail(stdout) {
@@ -129,21 +158,21 @@ function didRecoverAfterError(stdout) {
 
 const HTTP_STATUS_PREFIX = '(?:HTTP(?:/\\d(?:\\.\\d)?)?\\s*|["\']?status(?:Code|_code)?["\']?\\s*[:=]\\s*)';
 const STRICT_RATE_LIMIT_RE = new RegExp(
-  `FreeUsageLimitError|too many requests|${HTTP_STATUS_PREFIX}429\\b|\\b429\\s+Too Many Requests\\b`,
+  `FreeUsageLimitError|provider\\.free-limit|Free usage limit reached|too many requests|${HTTP_STATUS_PREFIX}429\\b|\\b429\\s+Too Many Requests\\b`,
   'i'
 );
 const LOOSE_RATE_LIMIT_RE = /rate[_\s-]?limit|quota exceeded/i;
 const CONTEXT_OVERFLOW_RE = new RegExp(
-  `context[_\s-]*(?:length|window|limit)[_\s-]*exceeded|maximum context length|prompt is too long|token[_\s-]*limit[_\s-]*exceeded|input too long|request too large|payload too large|${HTTP_STATUS_PREFIX}413\\b|\\b413\\s+Payload Too Large\\b`,
+  `context[_\\s-]*(?:length|window|limit)[_\\s-]*exceeded|maximum context length|prompt is too long|token[_\\s-]*limit[_\\s-]*exceeded|input too long|request too large|payload too large|${HTTP_STATUS_PREFIX}413\\b|\\b413\\s+Payload Too Large\\b`,
   'i'
 );
 const MODEL_UNAVAILABLE_RE = new RegExp(
-  `model[_\s-]*(?:not[_\s-]*found|unavailable|does not exist)|unknown model|no such model|unsupported model|${HTTP_STATUS_PREFIX}404\\b|\\b404\\s+Not Found\\b`,
+  `model[_\\s-]*(?:not[_\\s-]*found|unavailable|does not exist)|unknown model|no such model|unsupported model|${HTTP_STATUS_PREFIX}404\\b|\\b404\\s+Not Found\\b`,
   'i'
 );
 const GLOBAL_AUTH_RE = /all providers failed auth|global authentication failed|opencode login required|not authenticated with opencode|missing opencode auth token|no authenticated provider/i;
 const AUTH_ERROR_RE = new RegExp(
-  `incorrect\\s+api\\s+key|invalid[_\s-]*api[_\s-]*key|missing[_\s-]*api[_\s-]*key|api[_\s-]*key\\s+(?:is\\s+)?(?:invalid|missing|expired|incorrect)|authentication[_\s-]*failed|credential[s]?[_\s-]*(?:error|invalid|missing)|provider[^\\n]{0,40}\\b(?:unauthorized|forbidden)\\b|${HTTP_STATUS_PREFIX}40[13]\\b|\\b401\\s+Unauthorized\\b|\\b403\\s+Forbidden\\b`,
+  `incorrect\\s+api\\s+key|invalid[_\\s-]*api[_\\s-]*key|missing[_\\s-]*api[_\\s-]*key|api[_\\s-]*key\\s+(?:is\\s+)?(?:invalid|missing|expired|incorrect)|authentication[_\\s-]*failed|credential[s]?[_\\s-]*(?:error|invalid|missing)|provider[^\\n]{0,40}\\b(?:unauthorized|forbidden)\\b|${HTTP_STATUS_PREFIX}40[13]\\b|\\b401\\s+Unauthorized\\b|\\b403\\s+Forbidden\\b`,
   'i'
 );
 const TEST_OUTPUT_LINE_RE = /^\s*(?:(?:FAIL|PASS|AssertionError|Expected|Received)\b|(?:✓|✗|×)(?:\s|$)|expect\(|assert\.)|\b(?:tests?|assertions?)\s+(?:passed|failed)\b/i;
@@ -201,21 +230,21 @@ const LOCAL_ENV_RE = /\bENOENT\b|\bEACCES\b|\bEPERM\b|command not found|is not r
 const SECRET_KEY_SUFFIX = '(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|authorization|password|passwd|secret|credential|token)';
 const ENV_SECRET_KEY = `[A-Z0-9_]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL)[A-Z0-9_]*`;
 const QUOTED_JSON_SECRET_RE = new RegExp(
-  `(\\\\*["'])([A-Za-z0-9_]*${SECRET_KEY_SUFFIX}|${ENV_SECRET_KEY})\\1(\\s*[:=]\\s*)(\\\\*["'])(?!<REDACTED>)(?:(?!\\4)[^\\r\\n]){4,}\\4`,
+  `(\\\\*["'])([A-Za-z0-9_]*${SECRET_KEY_SUFFIX}|${ENV_SECRET_KEY})\\1(\\s*[:=]\\s*)(\\\\*["'])(?!<REDACTED>)(?:(?!\\4)(?:\\\\.|[^\\r\\n])){4,}\\4`,
   'gi'
 );
 const UNQUOTED_KEY_QUOTED_VAL_RE = new RegExp(
-  `\\b([A-Za-z0-9_]*${SECRET_KEY_SUFFIX}|${ENV_SECRET_KEY})(\\s*[:=]\\s*)(["'])(?!<REDACTED>)(?:(?!\\3)[^\\r\\n]){4,}\\3`,
+  `\\b([A-Za-z0-9_]*${SECRET_KEY_SUFFIX}|${ENV_SECRET_KEY})(\\s*[:=]\\s*)(\\\\*["'])(?!<REDACTED>)(?:(?!\\3)(?:\\\\.|[^\\r\\n])){4,}\\3`,
   'gi'
 );
 const UNQUOTED_KV_SECRET_RE = new RegExp(
-  `\\b([A-Za-z0-9_]*${SECRET_KEY_SUFFIX}|${ENV_SECRET_KEY})(\\s*[:=]\\s*)(?!["']|<REDACTED>|(?:Bearer|Basic)\\s+<REDACTED>|(?:true|false|null|none|undefined)\\b)([^\\s"',;}{]{4,})`,
+  `\\b([A-Za-z0-9_]*${SECRET_KEY_SUFFIX}|${ENV_SECRET_KEY})(\\s*[:=]\\s*)(?!\\\\*["']|<REDACTED>|(?:Bearer|Basic)\\s+<REDACTED>|(?:true|false|null|none|undefined)\\b)((?:\\\\\\\\|\\\\(?!["'])|[^\\s"',;}{\\\\]){4,})`,
   'gi'
 );
 
 export function redactSecrets(text) {
   return String(text || '')
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '<REDACTED_PRIVATE_KEY>')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:(?!-----END [A-Z0-9 ]*PRIVATE KEY-----)[^"])*(?:-----END [A-Z0-9 ]*PRIVATE KEY-----)?/g, '<REDACTED_PRIVATE_KEY>')
     .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1<REDACTED>:<REDACTED>@')
     .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 <REDACTED>')
     .replace(/\b([Bb][Aa][Ss][Ii][Cc])\s+(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[A-Z][a-z]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}={0,2}(?=[\s"',;}\]]|$)/g, '$1 <REDACTED>')
@@ -334,6 +363,25 @@ function classifyOperationalHaystack(haystack, errList, stderrText, status, auth
     };
   }
   if (STRICT_RATE_LIMIT_RE.test(haystack)) {
+    const rawRetryAfterMs = extractRawRetryAfterMs(haystack);
+    if (isSharedFreeQuotaError(haystack) && Number.isFinite(rawRetryAfterMs) && rawRetryAfterMs > 60_000) {
+      const waitMin = Math.max(1, Math.round(rawRetryAfterMs / 60_000));
+      const resetClock = formatLocalResetClock(rawRetryAfterMs);
+      const resetAt = new Date(Date.now() + rawRetryAfterMs).toISOString();
+      return {
+        failed: true,
+        operational: true,
+        freeQuotaExhausted: true,
+        rawRetryAfterMs,
+        resetAt,
+        category: 'FREE_QUOTA_EXHAUSTED',
+        reason: `Shared OpenCode free quota exhausted (retry after ~${waitMin}m, est. reset ${resetClock} local). Connect a provider, subscribe to OpenCode Go, or wait for reset.`,
+        maxRetries: 0,
+        freshSessionOnRetry: false,
+        useRetryAfter: false,
+        warning: `Shared free quota exhausted — est. reset ${resetClock} local`,
+      };
+    }
     return {
       failed: true,
       operational: true,

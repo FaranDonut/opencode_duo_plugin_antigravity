@@ -80,6 +80,24 @@ interface FailoverInfo {
   git_checkpoint_available: boolean;
 }
 
+interface FailoverEvent {
+  ts: string | null;
+  agent_id: string;
+  state: string;
+  event: string;
+  from: string | null;
+  to: string | null;
+  category: string | null;
+  reason: string;
+}
+
+interface SnapshotWarning {
+  code: string;
+  scope: string;
+  message: string;
+  severity: 'warn' | 'error';
+}
+
 interface SwarmAgentInfo {
   agent_id: string;
   status: string;
@@ -94,6 +112,7 @@ interface SwarmAgentInfo {
   last_checkpoint_sha?: string | null;
   session_id: string | null;
   branch: string | null;
+  worktree_dir?: string | null;
   editable_files: string[];
   batch_mode?: string;
   batch_source?: string;
@@ -109,6 +128,17 @@ interface SwarmAgentInfo {
   last_category: string | null;
   last_reason: string | null;
   last_error: string | null;
+  heartbeat_at?: string | null;
+  grace_extended?: boolean;
+  stall_grace_extended?: boolean;
+  grace_extra_sec?: number | null;
+  stall_grace_sec?: number | null;
+  failover_events?: FailoverEvent[];
+  started_at?: string | null;
+  finished_at?: string | null;
+  elapsed_sec?: number | null;
+  retry_after_ms?: number | null;
+  reset_at?: string | null;
   recovery_file: string | null;
   lock_active: boolean;
 }
@@ -121,6 +151,16 @@ interface SwarmQueueEntry {
   status: string;
   owner: string | null;
   last_reason: string | null;
+  cooldown_until?: string | null;
+  cooldown_sec?: number | null;
+  cooldown_category?: string | null;
+}
+
+interface CooldownEntry {
+  model: string;
+  cooldown_until: string;
+  remaining_sec: number | null;
+  category: string | null;
 }
 
 interface SwarmInfo {
@@ -141,6 +181,7 @@ interface SwarmInfo {
   } | null;
   agents: SwarmAgentInfo[];
   queue: SwarmQueueEntry[];
+  cooldowns?: CooldownEntry[];
   integration: null | {
     status?: string;
     passed: boolean;
@@ -208,6 +249,8 @@ interface Snapshot {
     updated_at: string | null;
   }>;
   selected_task_id: string | null;
+  requested_task_missing?: boolean;
+  warnings?: SnapshotWarning[];
   task: null | {
     task_id: string;
     state: {
@@ -217,7 +260,7 @@ interface Snapshot {
       model: string | null;
       fallback_model?: string | null;
       active_model?: string | null;
-      max_rework: number;
+      max_rework: number | null;
       replan_count?: number;
       max_replan?: number;
       swarm_runs?: number;
@@ -264,6 +307,8 @@ interface Snapshot {
       frozen_files: string[];
       editable_files: string[];
       merged_acceptance_criteria: AcItem[];
+      ac_eval_source_iteration?: number | null;
+      ac_parse_warning?: string | null;
       verification_commands: string[];
     };
     git: {
@@ -280,10 +325,13 @@ interface Snapshot {
       live_frozen_violations: string[];
     };
     iterations: Array<{ number: number; name: string }>;
-    selected_iteration: number;
+    selected_iteration: number | null;
+    is_historical_iteration?: boolean;
+    ac_eval_source_iteration?: number | null;
+    warnings?: SnapshotWarning[];
     iteration_data: {
-      number: number;
-      name: string;
+      number: number | null;
+      name: string | null;
       logs_deferred?: boolean;
       eval: {
         exists: boolean;
@@ -293,6 +341,7 @@ interface Snapshot {
         reviewer: string | null;
         decision_maker: string | null;
         decision: string | null;
+        ac_parse_warning?: string | null;
         findings: FindingItem[];
       };
       logs: Record<string, LogSlice>;
@@ -328,7 +377,7 @@ type LogKey =
   | 'exec_stderr'
   | 'exec_report_summary';
 
-// Shared v3.5.0 status registry for lane pills, banners, and timeline events.
+// Shared v3.6.0 status registry for lane pills, banners, and timeline events.
 const STATUS_TONE_MAP: Record<string, Tone> = {
   READY: 'success',
   PASS: 'success',
@@ -362,7 +411,10 @@ const STATUS_TONE_MAP: Record<string, Tone> = {
   MAX_SWARM_RUNS_REACHED: 'danger',
   BUDGET_EXHAUSTED: 'danger',
   RATE_LIMITED: 'danger',
+  FREE_QUOTA_EXHAUSTED: 'danger',
   TIMEOUT: 'danger',
+  STALL_TIMEOUT: 'danger',
+  AUDIT_ERROR: 'danger',
   EXEC_ERROR: 'danger',
   STOP_ESCALATION: 'danger',
   REJECT: 'danger',
@@ -370,6 +422,19 @@ const STATUS_TONE_MAP: Record<string, Tone> = {
   CORE_TAKEOVER_BLOCKED: 'danger',
   GLOBAL_AUTH_ERROR: 'danger',
 };
+
+const CLOSED_FINDING_STATUSES = new Set([
+  'RESOLVED',
+  'FIXED',
+  'CLOSED',
+  'VERIFIED',
+  'VERIFIED_FIXED',
+  'WONTFIX',
+  'WONT_FIX',
+  'DISMISSED',
+  'FALSE_POSITIVE',
+  'DUPLICATE',
+]);
 
 const BANNER_ERROR_STATUSES = new Set(
   Object.entries(STATUS_TONE_MAP)
@@ -397,6 +462,116 @@ const QUEUE_STATUS_CLASS_ALLOWLIST = new Set([
   'unavailable-hard',
 ]);
 
+const SHORT_STATUS_LABELS: Record<string, string> = {
+  MODEL_SWITCH_LIMIT_REACHED: 'Switch Limit',
+  INTEGRATION_TEST_FAILED: 'Int. Test Fail',
+  INTEGRATION_CONFLICT: 'Int. Conflict',
+  INTEGRATION_ERROR: 'Int. Error',
+  INCOMPLETE_NO_CHANGES: 'No Changes',
+  FREE_QUOTA_EXHAUSTED: 'Quota Exhausted',
+  GLOBAL_AUTH_ERROR: 'Auth Error',
+  OWNERSHIP_VIOLATION: 'Ownership Viol.',
+  SCOPE_VIOLATION: 'Scope Viol.',
+  BASELINE_CHECK_FAILED: 'Baseline Fail',
+  CORE_TAKEOVER_BLOCKED: 'Core Cap',
+  MAX_REWORK_REACHED: 'Max Rework',
+  MAX_REPLAN_REACHED: 'Max Replan',
+  MAX_SWARM_RUNS_REACHED: 'Max Runs',
+  BUDGET_EXHAUSTED: 'Budget Cap',
+  CROSS_LANE_IMPORT: 'Cross-Lane Imp.',
+  SELF_TEST_FAILED: 'Self-Test Fail',
+  STOP_ESCALATION: 'Escalated',
+  STALL_TIMEOUT: 'Stall Timeout',
+  RATE_LIMITED: 'Rate Limited',
+  SYNTAX_ERROR: 'Syntax Error',
+  AUDIT_ERROR: 'Audit Error',
+  EXEC_ERROR: 'Exec Error',
+  NOT_READY: 'Not Ready',
+  FALLBACK_ACTIVE: 'Fallback',
+  INITIALIZED: 'Ready',
+  REPAIRING: 'Repairing',
+  RUNNING: 'Running',
+  READY: 'READY',
+  TIMEOUT: 'Timeout',
+};
+
+const TERMINAL_FAILED_LANE_STATUSES = new Set([
+  'MODEL_SWITCH_LIMIT_REACHED',
+  'STOP_ESCALATION',
+  'TIMEOUT',
+  'STALL_TIMEOUT',
+  'RATE_LIMITED',
+  'FREE_QUOTA_EXHAUSTED',
+  'GLOBAL_AUTH_ERROR',
+  'EXEC_ERROR',
+  'AUDIT_ERROR',
+  'SCOPE_VIOLATION',
+  'OWNERSHIP_VIOLATION',
+  'SELF_TEST_FAILED',
+  'SYNTAX_ERROR',
+  'CROSS_LANE_IMPORT',
+  'INCOMPLETE_NO_CHANGES',
+  'NOT_READY',
+  'FAILED',
+  'REJECT',
+]);
+
+const TERMINAL_LANE_STATUSES = new Set([
+  ...TERMINAL_FAILED_LANE_STATUSES,
+  'READY',
+  'PASS',
+  'DONE',
+]);
+
+function formatFriendlyStatus(raw: string | null | undefined): string {
+  const norm = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!norm) return 'Unknown';
+  return SHORT_STATUS_LABELS[norm] || norm.replace(/_/g, ' ');
+}
+
+function compactPath(raw: string | null | undefined, stripPrefix?: string | null): string {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+  let out = input;
+  if (stripPrefix) {
+    const pNorm = stripPrefix.replace(/[\\/]+$/, '');
+    if (pNorm && out.toLowerCase().startsWith(pNorm.toLowerCase())) {
+      out = out.slice(pNorm.length).replace(/^[\\/]+/, '');
+    }
+  }
+  const maxLen = 58;
+  if (out.length <= maxLen) return out;
+  const sep = out.includes('\\') && !out.includes('/') ? '\\' : '/';
+  const parts = out.split(/[\\/]+/).filter(Boolean);
+  if (parts.length >= 3) {
+    const tail = parts.slice(-2).join(sep);
+    if (tail.length + 4 <= maxLen) return `...${sep}${tail}`;
+  }
+  const head = out.slice(0, 18);
+  const end = out.slice(-(maxLen - 21));
+  return `${head}...${end}`;
+}
+
+function makeWarningSvg(): SVGSVGElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'inline-svg');
+  const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p1.setAttribute('d', 'M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z');
+  const p2 = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+  p2.setAttribute('x1', '12'); p2.setAttribute('y1', '9'); p2.setAttribute('x2', '12'); p2.setAttribute('y2', '13');
+  const p3 = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+  p3.setAttribute('x1', '12'); p3.setAttribute('y1', '17'); p3.setAttribute('x2', '12.01'); p3.setAttribute('y2', '17');
+  svg.append(p1, p2, p3);
+  return svg;
+}
+
 function getStatusTone(status: string | null | undefined, usedFallback = false, lockActive = false): Tone {
   const norm = typeof status === 'string' ? status.trim().toUpperCase() : '';
   if (norm && Object.prototype.hasOwnProperty.call(STATUS_TONE_MAP, norm)) {
@@ -407,6 +582,48 @@ function getStatusTone(status: string | null | undefined, usedFallback = false, 
   if (usedFallback) return 'warning';
   if (lockActive) return 'active';
   return 'idle';
+}
+
+function formatCountdown(isoTs: string | null | undefined): { text: string; expired: boolean } | null {
+  if (!isoTs) return null;
+  const targetMs = Date.parse(isoTs);
+  if (!Number.isFinite(targetMs)) return null;
+  const remSec = Math.max(0, Math.floor((targetMs - Date.now()) / 1000));
+  if (remSec <= 0) return { text: 'Ready', expired: true };
+  const h = Math.floor(remSec / 3600);
+  const m = Math.floor((remSec % 3600) / 60);
+  const s = remSec % 60;
+  if (h > 0) return { text: `${h}h ${String(m).padStart(2, '0')}m`, expired: false };
+  return { text: `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`, expired: false };
+}
+
+function formatLocalClock(isoTs: string): string {
+  const ms = Date.parse(isoTs);
+  if (!Number.isFinite(ms)) return isoTs;
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function refreshLiveCountdowns(): void {
+  if (document.hidden) return;
+  const nodes = document.querySelectorAll<HTMLElement>('[data-cooldown-until]');
+  for (const node of nodes) {
+    const iso = node.dataset.cooldownUntil || '';
+    const prefix = node.dataset.cooldownPrefix || '';
+    const suffix = node.dataset.cooldownSuffix || '';
+    const cd = formatCountdown(iso);
+    if (!cd) continue;
+    node.textContent = cd.expired ? `${prefix}Ready${suffix}` : `${prefix}${cd.text}${suffix}`;
+    node.classList.toggle('expired', cd.expired);
+  }
+}
+
+let countdownTimer: number | null = null;
+function ensureCountdownTimer(): void {
+  if (countdownTimer !== null) return;
+  countdownTimer = window.setInterval(() => {
+    refreshLiveCountdowns();
+  }, 1000);
 }
 
 function getSafeQueueStatusClass(rawStatus: unknown): { label: string; className: string } {
@@ -421,19 +638,33 @@ const uiState = {
   selectedCwd: null as string | null,
   selectedTaskId: null as string | null,
   selectedIteration: null as number | null,
+  selectedStep: null as number | null,
   activeTab: 'overview' as 'overview' | 'findings' | 'logs' | 'diff',
+  findingFilter: 'all' as 'all' | 'open' | 'blocking' | 'resolved',
   activeLog: 'test_log' as LogKey,
+  logQuery: '',
   autoPoll: true,
   wrapLogs: true,
   inFlight: false,
   pendingRefetch: false,
   requestSeq: 0,
   latestRenderedSeq: 0,
+  consecutiveErrors: 0,
+  lastSuccessAt: null as string | null,
+  lastErrorMsg: null as string | null,
+  lastToastMsg: null as string | null,
   pollTimer: null as number | null,
   toastTimer: null as number | null,
 };
 
-const app = new App({ name: 'OpenCode Duo Monitor', version: '3.5.0' }, {});
+const STEP_DETAILS: Record<number, string> = {
+  1: 'Orchestrator Phase 1: 1A Neon High plans spec, ownership (default core-first + dual swarm), and AC in Plan Mode. 1B Helium High implements core modules (~50%, max 60%), baseline SHA, and init checks.',
+  2: 'Phase 2 Restricted Parallel Swarm: A1 (DeepSeek) and A2 (Muse Ember 1.1) work in isolated worktrees with batch pacing, repair cap 3, and model switch cap 3.',
+  3: 'Phase 3A Read-Only Audit: Helium XHigh verifies diff, runs test command, records F-xx evidence, and validates audit-check.',
+  4: 'Orchestrator Phase 3B Decide: returns to Neon High (Plan Mode) for PASS (human approval), REWORK, REPLAN, or REJECT.',
+};
+
+const app = new App({ name: 'OpenCode Duo Monitor', version: '3.6.0' }, {});
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -460,9 +691,9 @@ function formatDuration(sec: number): string {
 }
 
 function formatShortTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
+  if (!iso) return 'N/A';
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
+  if (Number.isNaN(d.getTime())) return 'N/A';
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
@@ -471,7 +702,9 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
-function showToast(message: string, isError = false): void {
+function showToast(message: string, isError = false, force = false): void {
+  if (isError && !force && uiState.lastToastMsg === message) return;
+  uiState.lastToastMsg = isError ? message : null;
   const bar = byId('toast-bar');
   bar.textContent = message;
   bar.classList.toggle('error', isError);
@@ -480,6 +713,20 @@ function showToast(message: string, isError = false): void {
   uiState.toastTimer = window.setTimeout(() => {
     bar.hidden = true;
   }, 3200);
+}
+
+function updateSyncStatusBar(): void {
+  const bar = byId('sync-status-bar');
+  const text = byId('sync-status-text');
+  if (uiState.consecutiveErrors <= 0) {
+    bar.hidden = true;
+    text.textContent = '';
+    return;
+  }
+  const syncLabel = uiState.lastSuccessAt ? `last sync ${formatShortTime(uiState.lastSuccessAt)}` : 'no sync yet';
+  const errDetail = uiState.lastErrorMsg ? ` · ${uiState.lastErrorMsg.slice(0, 80)}` : '';
+  text.textContent = `Stale / offline · ${syncLabel}${errDetail}`;
+  bar.hidden = false;
 }
 
 function applyHostContext(ctx: ReturnType<App['getHostContext']>): void {
@@ -530,23 +777,123 @@ function selectTab(tabName: 'overview' | 'findings' | 'logs' | 'diff', focusTab 
   for (const [key, panelId] of Object.entries(map)) {
     const panel = byId(panelId);
     if (key === tabName) {
+      panel.hidden = false;
       panel.removeAttribute('hidden');
       panel.tabIndex = 0;
     } else {
-      panel.setAttribute('hidden', 'until-found');
+      panel.hidden = true;
+      panel.setAttribute('hidden', '');
       panel.removeAttribute('tabindex');
     }
   }
 }
 
+function flashBtnLabel(btn: HTMLElement | null | undefined, label: string): void {
+  if (!btn) return;
+  const orig = btn.dataset.origLabel || btn.textContent || 'Copy';
+  btn.dataset.origLabel = orig;
+  btn.textContent = label;
+  window.setTimeout(() => {
+    btn.textContent = orig;
+  }, 1500);
+}
+
+async function copyTextWithFallback(
+  text: string,
+  triggerBtn?: HTMLElement | null,
+  sourceEl?: HTMLElement | null
+): Promise<'clipboard' | 'execCommand' | 'selected' | 'empty'> {
+  if (!text) {
+    showToast('Nothing to copy.', false);
+    return 'empty';
+  }
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      flashBtnLabel(triggerBtn, 'Copied!');
+      showToast('Copied to clipboard.');
+      return 'clipboard';
+    }
+  } catch {
+    // Fall through to execCommand / Selection fallback in sandboxed iframes
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.focus?.();
+    ta.select?.();
+    const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+    ta.remove?.();
+    if (ok) {
+      flashBtnLabel(triggerBtn, 'Copied!');
+      showToast('Copied to clipboard.');
+      return 'execCommand';
+    }
+  } catch {
+    // Fall through to Selection highlight
+  }
+  try {
+    if (sourceEl && typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
+      const range = document.createRange();
+      range.selectNodeContents(sourceEl);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      flashBtnLabel(triggerBtn, 'Selected');
+      showToast('Text selected — press Ctrl+C to copy.');
+      return 'selected';
+    }
+  } catch {
+    // Ignore selection errors in restricted hosts
+  }
+  flashBtnLabel(triggerBtn, 'Ctrl+C');
+  showToast('Clipboard blocked — select text and press Ctrl+C.', true);
+  return 'selected';
+}
+
+async function pasteTextWithFallback(
+  inputEl: HTMLInputElement,
+  triggerBtn?: HTMLElement | null
+): Promise<'clipboard' | 'manual'> {
+  try {
+    if (navigator?.clipboard?.readText) {
+      const txt = await navigator.clipboard.readText();
+      if (txt && txt.trim()) {
+        inputEl.value = txt.trim();
+        inputEl.focus?.();
+        flashBtnLabel(triggerBtn, 'Pasted!');
+        showToast('Pasted from clipboard.');
+        return 'clipboard';
+      }
+    }
+  } catch {
+    // Sandbox blocked readText — fall back to manual Ctrl+V
+  }
+  inputEl.focus?.();
+  inputEl.select?.();
+  flashBtnLabel(triggerBtn, 'Ctrl+V');
+  showToast('Focus ready — press Ctrl+V to paste.');
+  return 'manual';
+}
+
 function syncLogPillSelection(): void {
-  const logButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#log-source-pills [data-log]'));
-  const activeBtn = logButtons.find((b) => b.dataset.log === uiState.activeLog);
-  if (!activeBtn || activeBtn.hidden) {
+  const logSelect = byId<HTMLSelectElement>('log-source-select');
+  const selectedOpt = Array.from(logSelect.options).find((o) => o.value === uiState.activeLog);
+  if (!selectedOpt || selectedOpt.disabled || selectedOpt.hidden) {
     uiState.activeLog = 'test_log';
   }
+  logSelect.value = uiState.activeLog;
+  const logButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#log-source-pills [data-log]'));
   for (const btn of logButtons) {
-    const isActive = btn.dataset.log === uiState.activeLog;
+    const isActive = !btn.hidden && btn.dataset.log === uiState.activeLog;
     btn.classList.toggle('active', isActive);
     btn.setAttribute('aria-pressed', String(isActive));
   }
@@ -556,22 +903,41 @@ function renderLogViewer(): void {
   const task = uiState.snapshot?.task;
   const logViewer = byId('log-viewer');
   const logMeta = byId('log-file-meta');
+  const matchMeta = byId('log-match-meta');
   if (!task) {
-    logMeta.textContent = '—';
+    logMeta.textContent = 'Ready';
+    matchMeta.textContent = '';
     logViewer.textContent = '(no active task)';
     return;
   }
   const logSlice = task.iteration_data.logs[uiState.activeLog];
-  if (task.iteration_data.logs_deferred) {
-    logMeta.textContent = `${task.iteration_data.name} · loading full redacted log…`;
-    logViewer.textContent = '(loading log contents via app-only snapshot…)';
+  const iterLabel = task.iteration_data.name || 'No iterations yet';
+  if (task.iteration_data.number === null) {
+    logMeta.textContent = 'No iterations yet';
+    matchMeta.textContent = '';
+    logViewer.textContent = '(no iterations yet)';
+  } else if (task.iteration_data.logs_deferred) {
+    logMeta.textContent = `${iterLabel}: loading full redacted log...`;
+    matchMeta.textContent = '';
+    logViewer.textContent = '(loading log contents via app-only snapshot...)';
   } else if (!logSlice || !logSlice.exists) {
-    logMeta.textContent = `${task.iteration_data.name} · file not found`;
+    logMeta.textContent = `${iterLabel}: file not found`;
+    matchMeta.textContent = '';
     logViewer.textContent = '(no output for this log source yet)';
   } else {
-    const truncNote = logSlice.truncated ? ' · tail (truncated)' : '';
-    logMeta.textContent = `${task.iteration_data.name} · ${formatBytes(logSlice.size_bytes)}${truncNote}`;
-    logViewer.textContent = logSlice.content || '(empty file)';
+    const truncNote = logSlice.truncated ? ' (tail truncated)' : '';
+    logMeta.textContent = `${iterLabel}: ${formatBytes(logSlice.size_bytes)}${truncNote}`;
+    const raw = logSlice.content || '';
+    const q = uiState.logQuery.trim().toLowerCase();
+    if (!q) {
+      matchMeta.textContent = '';
+      logViewer.textContent = raw || '(empty file)';
+    } else {
+      const lines = raw.split(/\r?\n/);
+      const filtered = lines.filter((ln) => ln.toLowerCase().includes(q));
+      matchMeta.textContent = `${filtered.length}/${lines.length} lines`;
+      logViewer.textContent = filtered.length > 0 ? filtered.join('\n') : `(no lines match "${uiState.logQuery.trim()}")`;
+    }
   }
   logViewer.classList.toggle('wrap', uiState.wrapLogs);
 }
@@ -621,20 +987,36 @@ function renderWorkspaceSelectors(snap: Snapshot): void {
   }
 }
 
-function appendKv(container: HTMLElement, key: string, value: string, valueClass?: string): void {
+function appendKv(container: HTMLElement, key: string, value: string, valueClass?: string, copyValue?: string): void {
   container.append(el('dt', undefined, key));
-  container.append(el('dd', valueClass, value));
+  if (copyValue) {
+    const dd = el('dd', valueClass);
+    const wrap = el('span', 'kv-copy-wrap');
+    const valSpan = el('span', undefined, value);
+    const copyBtn = el('button', 'kv-copy-btn', 'Copy');
+    copyBtn.type = 'button';
+    copyBtn.title = `Copy ${key}`;
+    copyBtn.setAttribute('aria-label', `Copy ${key}`);
+    copyBtn.addEventListener('click', () => {
+      void copyTextWithFallback(copyValue, copyBtn, valSpan);
+    });
+    wrap.append(valSpan, copyBtn);
+    dd.append(wrap);
+    container.append(dd);
+  } else {
+    container.append(el('dd', valueClass, value));
+  }
 }
 
-function renderIterPills(containerId: string, iterations: Array<{ number: number; name: string }>, selected: number): void {
+function renderIterPills(containerId: string, iterations: Array<{ number: number; name: string }>, selected: number | null): void {
   const wrap = byId(containerId);
   wrap.replaceChildren();
   if (iterations.length === 0) {
-    wrap.append(el('span', 'meta-muted', `iter-${String(selected).padStart(2, '0')}`));
+    wrap.append(el('span', 'meta-muted', selected === null ? 'No iterations yet' : `iter-${String(selected).padStart(2, '0')}`));
     return;
   }
   for (const it of iterations) {
-    const isActive = it.number === selected;
+    const isActive = selected !== null && it.number === selected;
     const btn = el('button', `seg-pill${isActive ? ' active' : ''}`, it.name);
     btn.type = 'button';
     btn.setAttribute('aria-pressed', String(isActive));
@@ -673,6 +1055,45 @@ function renderActive(snap: Snapshot): void {
   // Banners
   const bannerStack = byId('banner-stack');
   bannerStack.replaceChildren();
+  if (task.is_historical_iteration && task.selected_iteration !== null && st.iteration > 0) {
+    const b = el('div', 'banner tone-warning');
+    const row = el('div', 'banner-row');
+    row.append(el('strong', undefined, `Viewing ${task.iteration_data.name || `iter-${String(task.selected_iteration).padStart(2, '0')}`} (historical)`));
+    const backBtn = el('button', 'mini-btn', `Back to active (iter-${String(st.iteration).padStart(2, '0')})`);
+    backBtn.type = 'button';
+    backBtn.addEventListener('click', () => {
+      uiState.selectedIteration = st.iteration;
+      uiState.requestSeq += 1;
+      void fetchSnapshot();
+    });
+    row.append(backBtn);
+    b.append(row);
+    b.append(el('span', undefined, `Phase, locks & swarm cards reflect live iter-${String(st.iteration).padStart(2, '0')}.`));
+    bannerStack.append(b);
+  }
+  const snapWarnings = Array.isArray(snap.warnings) && snap.warnings.length > 0
+    ? snap.warnings
+    : (Array.isArray(task.warnings) ? task.warnings : []);
+  if (snapWarnings.length > 0) {
+    const hasErrWarn = snapWarnings.some((w) => w.severity === 'error');
+    const b = el('div', `banner ${hasErrWarn ? 'tone-danger' : 'tone-warning'}`);
+    b.append(el('strong', undefined, `${snapWarnings.length} Monitor Warning${snapWarnings.length === 1 ? '' : 's'}`));
+    if (snapWarnings.length <= 2) {
+      for (const w of snapWarnings) {
+        b.append(el('span', undefined, `${w.scope}: ${w.message}`));
+      }
+    } else {
+      const det = el('details', 'warnings-disclosure');
+      det.append(el('summary', undefined, 'Show warning details'));
+      const ul = el('ul', 'warnings-list');
+      for (const w of snapWarnings) {
+        ul.append(el('li', undefined, `[${w.code}] ${w.scope}: ${w.message}`));
+      }
+      det.append(ul);
+      b.append(det);
+    }
+    bannerStack.append(b);
+  }
   if (task.lock.active) {
     const b = el('div', 'banner tone-active');
     const ownerKey = String(task.lock.owner || '').toLowerCase();
@@ -692,16 +1113,18 @@ function renderActive(snap: Snapshot): void {
     b.append(el('span', undefined, 'state.foundation_commit failed SHA validation and was ignored for git diff.'));
     bannerStack.append(b);
   }
+  const statusUpper = String(st.status || '').toUpperCase();
+  const isTerminal = statusUpper === 'PASS' || statusUpper === 'REJECT';
   if (git.branch_mismatch) {
-    const b = el('div', 'banner tone-danger');
-    b.append(el('strong', undefined, 'BRANCH MISMATCH'));
+    const b = el('div', isTerminal ? 'banner tone-idle' : 'banner tone-danger');
+    b.append(el('strong', undefined, isTerminal ? `BRANCH CHANGED POST-${statusUpper}` : 'BRANCH MISMATCH'));
     b.append(el('span', undefined, `Expected '${git.expected_branch}', current '${git.current_branch}'.`));
     bannerStack.append(b);
   }
   if (git.live_frozen_violations.length > 0) {
-    const b = el('div', 'banner tone-danger');
-    b.append(el('strong', undefined, `FROZEN VIOLATION (${git.live_frozen_violations.length})`));
-    b.append(el('span', undefined, git.live_frozen_violations.join(', ')));
+    const b = el('div', isTerminal ? 'banner tone-warning' : 'banner tone-danger');
+    b.append(el('strong', undefined, isTerminal ? `POST-${statusUpper} EDITS (${git.live_frozen_violations.length})` : `FROZEN VIOLATION (${git.live_frozen_violations.length})`));
+    b.append(el('span', undefined, isTerminal ? `Edited after ${statusUpper} (informational): ${git.live_frozen_violations.join(', ')}` : git.live_frozen_violations.join(', ')));
     bannerStack.append(b);
   }
   if (Array.isArray(st.bypassed_guards) && st.bypassed_guards.length > 0) {
@@ -711,7 +1134,6 @@ function renderActive(snap: Snapshot): void {
     bannerStack.append(b);
   }
   const fo = task.failover;
-  const statusUpper = String(st.status || '').toUpperCase();
   if (fo.state === 'STOP_ESCALATION') {
     const b = el('div', 'banner tone-danger');
     b.append(el('strong', undefined, 'STOP ESCALATION'));
@@ -720,7 +1142,7 @@ function renderActive(snap: Snapshot): void {
   } else if (['FALLBACK_ACTIVE', 'PRIMARY_RETRY', 'FAILOVER_CHECKPOINT', 'RECOVERY_COMPLETE'].includes(fo.state)) {
     const b = el('div', 'banner tone-warning');
     b.append(el('strong', undefined, fo.state.replace(/_/g, ' ')));
-    b.append(el('span', undefined, fo.last_reason || `Active model: ${fo.active_model || '—'}`));
+    b.append(el('span', undefined, fo.last_reason || `Active model: ${fo.active_model || 'N/A'}`));
     bannerStack.append(b);
   } else if (st.last_error && BANNER_ERROR_STATUSES.has(statusUpper)) {
     const b = el('div', 'banner tone-danger');
@@ -750,11 +1172,12 @@ function renderActive(snap: Snapshot): void {
     }
   }
 
-  // KPIs (scope verify to active iteration)
+  // KPIs (scope verify to active iteration; never render rework X/0)
   byId('kpi-iter').textContent = String(st.iteration || 0);
   const kpiRework = byId('kpi-rework');
-  kpiRework.textContent = `${st.rework_count}/${st.max_rework}`;
-  kpiRework.className = `kpi-value${st.rework_count >= st.max_rework && st.max_rework > 0 ? ' tone-warning' : ''}`;
+  const hasMaxRework = st.max_rework !== null && st.max_rework !== undefined && st.max_rework > 0;
+  kpiRework.textContent = hasMaxRework ? `${st.rework_count}/${st.max_rework}` : String(st.rework_count);
+  kpiRework.className = `kpi-value${hasMaxRework && st.rework_count >= (st.max_rework as number) ? ' tone-warning' : ''}`;
 
   const kpiFindings = byId('kpi-findings');
   kpiFindings.textContent = String(st.open_findings.length);
@@ -771,7 +1194,7 @@ function renderActive(snap: Snapshot): void {
     kpiVerify.textContent = `STALE (i${st.last_verify.iteration})`;
     kpiVerify.className = 'kpi-value tone-warning';
   } else {
-    kpiVerify.textContent = '—';
+    kpiVerify.textContent = 'Pending';
     kpiVerify.className = 'kpi-value';
   }
 
@@ -779,7 +1202,7 @@ function renderActive(snap: Snapshot): void {
   const evalData = task.iteration_data.eval;
   const evalFindings = evalData.findings || [];
   const openFindingsCount = evalData.exists
-    ? evalFindings.filter((f) => String(f.status || '').toUpperCase() !== 'RESOLVED').length
+    ? evalFindings.filter((f) => !CLOSED_FINDING_STATUSES.has(String(f.status || '').toUpperCase())).length
     : st.open_findings.length;
   const fCountBadge = byId('tab-findings-count');
   fCountBadge.textContent = String(openFindingsCount);
@@ -798,6 +1221,12 @@ function renderActive(snap: Snapshot): void {
     const dualOnly = pill.dataset.dualOnly === 'true';
     pill.hidden = !isSwarm || (dualOnly && isSingleLane);
   }
+  const ogSwarm = document.getElementById('optgroup-swarm') as HTMLOptGroupElement | null;
+  const ogA1 = document.getElementById('optgroup-a1') as HTMLOptGroupElement | null;
+  const ogA2 = document.getElementById('optgroup-a2') as HTMLOptGroupElement | null;
+  if (ogSwarm) ogSwarm.disabled = !isSwarm;
+  if (ogA1) ogA1.disabled = !isSwarm;
+  if (ogA2) ogA2.disabled = !isSwarm || isSingleLane;
   syncLogPillSelection();
 
   if (isSwarm && sw) {
@@ -807,53 +1236,203 @@ function renderActive(snap: Snapshot): void {
     let readyCount = 0;
     for (const a of sw.agents) {
       if (a.status === 'READY') readyCount += 1;
-      const tile = el('div', 'model-tile');
-      const head = el('div', 'model-tile-head');
-      head.append(el('span', 'sub-label', a.agent_id));
+      const statusUp = String(a.status || '').toUpperCase();
+      const isLaneFailed = TERMINAL_FAILED_LANE_STATUSES.has(statusUp);
+      const isLaneRunning = statusUp === 'RUNNING' || Boolean(a.lock_active);
       const aTone = getStatusTone(a.status, a.used_fallback, a.lock_active);
-      head.append(el('span', `model-status-pill tone-${aTone}`, a.status));
+
+      const tile = el('div', `model-tile state-${aTone}`);
+      const head = el('div', 'model-tile-head');
+      head.append(el('span', 'sub-label lane-title', a.agent_id));
+      const pill = el('span', `model-status-pill tone-${aTone}`, formatFriendlyStatus(a.status));
+      pill.title = a.status;
+      pill.dataset.status = a.status;
+      head.append(pill);
       tile.append(head);
-      tile.append(el('div', 'model-tile-id', a.active_model || a.primary_model || '—'));
-      const batchTag = (a.total_batches && a.total_batches > 1)
-        ? ` · batch: ${a.completed_batches ?? 0}/${a.total_batches}`
-        : '';
-      const meta = el('div', 'meta-muted', `retry: ${a.retry_count} · repair: ${a.repair_count ?? 0} · sw: ${a.failover_count} · files: ${a.changed_files.length}/${a.editable_files.length}${batchTag}`);
-      tile.append(meta);
-      if (a.total_batches && a.total_batches > 1 && Array.isArray(a.batch_plan) && a.batch_plan.length > 0) {
-        const bSummary = a.batch_plan
-          .map((b) => `B${b.index}${b.status === 'DONE' ? '✓' : b.status === 'RUNNING' ? '…' : b.status === 'FAILED' ? '!' : '○'}`)
-          .join(' ');
-        tile.append(el('div', 'meta-muted', `pacing: ${bSummary}`));
+
+      const titleRow = el('div', 'model-tile-title-row');
+      const modelId = a.active_model || a.primary_model || 'N/A';
+      const modelEl = el('div', 'model-tile-id', modelId);
+      modelEl.title = a.primary_model && a.primary_model !== modelId ? `${modelId} (primary: ${a.primary_model})` : modelId;
+      titleRow.append(modelEl);
+      if (a.used_fallback) {
+        titleRow.append(el('span', 'fallback-chip', 'Fallback'));
       }
-      if (a.branch) tile.append(el('div', 'meta-muted', a.branch));
+      // M-03: live grace badge ONLY while actively running
+      if (isLaneRunning && (a.grace_extended || a.stall_grace_extended)) {
+        const gLabel = a.stall_grace_extended && a.stall_grace_sec
+          ? `stall +${a.stall_grace_sec}s`
+          : (a.grace_extended && a.grace_extra_sec ? `grace +${a.grace_extra_sec}s` : (a.stall_grace_extended ? 'stall grace' : 'grace'));
+        const gChip = el('span', 'live-grace-chip', gLabel);
+        gChip.title = 'Live timeout extension currently active for this running lane';
+        titleRow.append(gChip);
+      }
+      tile.append(titleRow);
+
+      // M-02: Native <progress> with semantic state styling
+      const totalB = a.total_batches ?? 0;
+      const doneB = a.completed_batches ?? 0;
+      const pct = totalB > 0 ? Math.round((doneB / totalB) * 100) : (a.status === 'READY' ? 100 : 0);
+      if (totalB > 0 || a.status === 'READY') {
+        const pRow = el('div', 'progress-row');
+        const pState = isLaneFailed ? 'danger' : (pct >= 100 ? 'done' : (aTone === 'warning' ? 'warning' : 'running'));
+        const pMeta = el('div', `progress-meta state-${pState}`);
+        const leftLbl = isLaneFailed
+          ? `Stopped at ${totalB > 0 ? `${doneB}/${totalB}` : `${pct}%`}`
+          : (totalB > 0 ? `Batches ${doneB}/${totalB}` : 'Completed');
+        pMeta.append(el('span', undefined, leftLbl));
+        pMeta.append(el('span', undefined, `${Math.max(0, Math.min(100, pct))}%`));
+        pRow.append(pMeta);
+
+        const prog = el('progress', `lane-progress state-${pState}`);
+        prog.max = 100;
+        prog.value = Math.max(0, Math.min(100, pct));
+        prog.setAttribute(
+          'aria-label',
+          `${a.agent_id} batch progress: ${totalB > 0 ? `${doneB} of ${totalB}` : `${pct}%`}${isLaneFailed ? ', stopped' : (pct >= 100 ? ', done' : '')}`
+        );
+        pRow.append(prog);
+        tile.append(pRow);
+      }
+
+      // M-05: Structured metric chip strip with <abbr> tooltips
+      const chips = el('ul', 'metric-chips');
+      const addMetric = (abbrText: string, titleText: string, valText: string, toneCls?: string) => {
+        const li = el('li', `metric-chip${toneCls ? ` tone-${toneCls}` : ''}`);
+        const ab = el('abbr', undefined, abbrText);
+        ab.title = titleText;
+        li.append(ab, el('strong', undefined, valText));
+        chips.append(li);
+      };
+      addMetric('sw', 'Model switches used', String(a.failover_count), a.failover_count > 0 ? 'warning' : undefined);
+      addMetric('rst', 'Real worktree resets to committed checkpoint', String(a.checkpoint_resets ?? 0), (a.checkpoint_resets ?? 0) > 0 ? 'danger' : undefined);
+      addMetric('rep', 'In-place repair attempts on same model', String(a.repair_count ?? 0));
+      addMetric('ret', 'Transient retries (429 / 5xx / network)', String(a.retry_count));
+      if (a.elapsed_sec !== null && a.elapsed_sec !== undefined) {
+        addMetric('t', 'Elapsed wall time', `${a.elapsed_sec}s`);
+      }
+      tile.append(chips);
+
+      // Files count + batch summary
+      const filesRow = el('div', 'path-compact');
+      filesRow.append(el('span', 'path-compact-label', 'files:'));
+      filesRow.append(el('span', 'path-compact-val', `${a.changed_files.length}/${a.editable_files.length}`));
+      tile.append(filesRow);
+
+      if (totalB > 1 && Array.isArray(a.batch_plan) && a.batch_plan.length > 0) {
+        const bSummary = a.batch_plan
+          .map((b) => `B${b.index}:${b.status === 'DONE' ? 'DONE' : b.status === 'RUNNING' ? 'RUN' : b.status === 'FAILED' ? 'FAIL' : 'WAIT'}`)
+          .join(' · ');
+        tile.append(el('div', 'meta-muted', bSummary));
+      }
+      if (a.branch) {
+        const brRow = el('div', 'path-compact');
+        brRow.append(el('span', 'path-compact-label', 'branch:'));
+        const brVal = el('span', 'path-compact-val', compactPath(a.branch));
+        brVal.title = a.branch;
+        brRow.append(brVal);
+        tile.append(brRow);
+      }
       if (a.last_reason || a.last_error) {
         const msg = el('div', `failover-reason tone-${aTone === 'danger' ? 'danger' : 'warning'}`, a.last_error || a.last_reason || '');
         tile.append(msg);
       }
+      if (a.reset_at) {
+        const cd = formatCountdown(a.reset_at);
+        const resetLine = el('div', 'meta-muted cooldown-line');
+        resetLine.dataset.cooldownUntil = a.reset_at;
+        resetLine.dataset.cooldownPrefix = 'Reset in ';
+        resetLine.dataset.cooldownSuffix = ` (${formatLocalClock(a.reset_at)})`;
+        resetLine.textContent = cd && !cd.expired
+          ? `Reset in ${cd.text} (${formatLocalClock(a.reset_at)})`
+          : `Reset Ready (${formatLocalClock(a.reset_at)})`;
+        tile.append(resetLine);
+      }
+      // M-04: Compact last operation with ellipsis + tooltip + expandable full text
       if (a.last_operation) {
-        tile.append(el('div', 'meta-muted', `last: ${a.last_operation}`));
+        const opRow = el('div', 'path-compact');
+        opRow.append(el('span', 'path-compact-label', 'last:'));
+        const compacted = compactPath(a.last_operation, a.worktree_dir || st.cwd);
+        const opVal = el('span', 'path-compact-val', compacted);
+        opVal.title = a.last_operation;
+        opRow.append(opVal);
+        tile.append(opRow);
+        if (a.last_operation.length > 52) {
+          const opDet = el('details', 'full-op-disclosure');
+          opDet.append(el('summary', undefined, 'Full last op'));
+          opDet.append(el('pre', 'full-op-pre', a.last_operation));
+          tile.append(opDet);
+        }
+      }
+      // M-07 + M-03: Collapsible failover timeline & historical grace record
+      const foEvents = Array.isArray(a.failover_events) ? a.failover_events : [];
+      const hasHistGrace = !isLaneRunning && (a.grace_extended || a.stall_grace_extended);
+      if (foEvents.length > 0 || hasHistGrace) {
+        const det = el('details', 'timeline-disclosure');
+        det.append(el('summary', undefined, `Failover & events (${foEvents.length})`));
+        if (hasHistGrace) {
+          const parts: string[] = [];
+          if (a.grace_extended) parts.push(a.grace_extra_sec ? `+${a.grace_extra_sec}s wall grace` : 'wall grace used');
+          if (a.stall_grace_extended) parts.push(a.stall_grace_sec ? `+${a.stall_grace_sec}s stall grace` : 'stall grace used');
+          det.append(el('div', 'meta-muted', `Historical timeout grace: ${parts.join(' · ')}`));
+        }
+        if (foEvents.length > 0) {
+          const list = el('ul', 'fo-events-list');
+          for (const ev of foEvents) {
+            const li = el('li', 'fo-event-item');
+            const evHead = el('div', 'fo-event-head');
+            evHead.append(el('span', 'badge', ev.event));
+            evHead.append(el('span', 'meta-muted', ev.ts ? formatShortTime(ev.ts) : 'n/a'));
+            li.append(evHead);
+            if (ev.from || ev.to || ev.category) {
+              const route = [
+                ev.from || ev.to ? `${ev.from || '-'} -> ${ev.to || '-'}` : '',
+                ev.category || '',
+              ].filter(Boolean).join(' · ');
+              li.append(el('div', 'fo-event-route', route));
+            }
+            if (ev.reason) li.append(el('div', 'fo-event-reason', ev.reason));
+            list.append(li);
+          }
+          det.append(list);
+        }
+        tile.append(det);
       }
       lanesGrid.append(tile);
     }
     const totalLanes = isSingleLane ? 1 : 2;
-    byId('swarm-mode-badge').textContent = `${readyCount}/${totalLanes} READY`;
-    byId('swarm-mode-badge').className = `phase-badge tone-${readyCount === totalLanes ? 'success' : 'active'}`;
+    const anyLaneFailed = sw.agents.some((a) => TERMINAL_FAILED_LANE_STATUSES.has(String(a.status || '').toUpperCase()));
+    byId('swarm-mode-badge').textContent = anyLaneFailed && readyCount < totalLanes
+      ? `${readyCount}/${totalLanes} READY · FAIL`
+      : `${readyCount}/${totalLanes} READY`;
+    byId('swarm-mode-badge').className = `phase-badge tone-${readyCount === totalLanes ? 'success' : (anyLaneFailed ? 'danger' : 'active')}`;
 
     const qList = byId('swarm-queue-list');
     qList.replaceChildren();
     let availCount = 0;
+    let cooldownCount = 0;
     for (const q of sw.queue) {
       const qSafe = getSafeQueueStatusClass(q.status);
       if (qSafe.label === 'AVAILABLE') availCount += 1;
+      const cd = q.cooldown_until ? formatCountdown(q.cooldown_until) : null;
+      if (cd && !cd.expired) cooldownCount += 1;
       const li = el('li', qSafe.className);
-      li.append(el('span', 'queue-idx', `${q.index}.`));
+      li.append(el('span', 'queue-idx', `#${q.index}`));
       li.append(el('span', 'queue-label', q.label));
       const tagText = q.owner ? `${qSafe.label} (${q.owner})` : qSafe.label;
       li.append(el('span', 'queue-status', tagText));
+      if (q.cooldown_until && cd) {
+        const cdEl = el('span', `queue-countdown${cd.expired ? ' expired' : ''}`, cd.expired ? 'Ready' : `Reset ${cd.text}`);
+        cdEl.dataset.cooldownUntil = q.cooldown_until;
+        cdEl.dataset.cooldownPrefix = 'Reset ';
+        li.append(cdEl);
+      }
       li.title = q.last_reason || q.id;
       qList.append(li);
     }
-    byId('swarm-queue-summary').textContent = `${availCount}/${sw.queue.length} available`;
+    byId('swarm-queue-summary').textContent = cooldownCount > 0
+      ? `${availCount}/${sw.queue.length} available · ${cooldownCount} cooldown`
+      : `${availCount}/${sw.queue.length} available`;
 
     const ig = sw.integration;
     const igBadge = byId('integration-badge');
@@ -861,9 +1440,27 @@ function renderActive(snap: Snapshot): void {
     const igConf = byId('integration-conflicts-box');
     igKv.replaceChildren();
     if (!ig) {
-      igBadge.className = 'phase-badge tone-idle';
-      igBadge.textContent = 'PENDING';
-      appendKv(igKv, 'Status', isSingleLane ? 'Waiting for agent-01 READY' : 'Waiting for both lanes READY');
+      // M-06: Derive Phase 2 badge from lane states when integration hasn't run yet
+      const anyErr = sw.agents.some((a) => TERMINAL_FAILED_LANE_STATUSES.has(String(a.status || '').toUpperCase()));
+      const anyRun = sw.agents.some((a) => String(a.status || '').toUpperCase() === 'RUNNING' || Boolean(a.lock_active));
+      const allReady = sw.agents.length > 0 && sw.agents.every((a) => String(a.status || '').toUpperCase() === 'READY');
+      if (anyErr) {
+        igBadge.className = 'phase-badge tone-danger';
+        igBadge.textContent = 'Swarm FAIL';
+        appendKv(igKv, 'Status', 'One or more lanes stopped before integration', 'tone-danger');
+      } else if (anyRun) {
+        igBadge.className = 'phase-badge tone-active';
+        igBadge.textContent = 'Running';
+        appendKv(igKv, 'Status', 'Waiting for active lane(s) to finish');
+      } else if (allReady) {
+        igBadge.className = 'phase-badge tone-active';
+        igBadge.textContent = 'Integrating';
+        appendKv(igKv, 'Status', 'All lanes READY — awaiting integration gate');
+      } else {
+        igBadge.className = 'phase-badge tone-idle';
+        igBadge.textContent = 'PENDING';
+        appendKv(igKv, 'Status', isSingleLane ? 'Waiting for agent-01 READY' : 'Waiting for both lanes READY');
+      }
       igConf.hidden = true;
     } else {
       const igStatus = typeof ig.status === 'string' && ig.status.trim()
@@ -917,6 +1514,8 @@ function renderActive(snap: Snapshot): void {
   const shortLabel = (modelId: string | null, fallbackLabel: string): string => {
     if (!modelId) return fallbackLabel;
     if (/deepseek/i.test(modelId)) return 'DeepSeek V4.1 Flash';
+    if (/muse/i.test(modelId)) return 'Muse Ember 1.1';
+    if (/big-pickle/i.test(modelId)) return 'Big Pickle';
     if (/mimo/i.test(modelId)) return 'MiMo V2.6 Flash';
     return modelId;
   };
@@ -938,7 +1537,7 @@ function renderActive(snap: Snapshot): void {
   fPill.className = `model-status-pill tone-${pillTone(fStatus)}`;
   fPill.textContent = fStatus.charAt(0) + fStatus.slice(1).toLowerCase();
   byId('fallback-model-name').textContent = fo.fallback_model
-    ? shortLabel(fo.fallback_model, 'MiMo V2.6 Flash')
+    ? shortLabel(fo.fallback_model, 'Muse Ember 1.1')
     : 'Disabled';
   byId('fallback-model-name').title = fo.fallback_model || '';
 
@@ -954,7 +1553,7 @@ function renderActive(snap: Snapshot): void {
 
   const foKv = byId('failover-kv');
   foKv.replaceChildren();
-  appendKv(foKv, 'Active model', fo.active_model || st.model || '—');
+  appendKv(foKv, 'Active model', fo.active_model || st.model || 'N/A');
   appendKv(foKv, 'Retry count', String(fo.retry_count ?? 0));
   appendKv(foKv, 'Failover count', String(fo.failover_count ?? 0));
   appendKv(foKv, 'Last error', fo.last_category || st.last_error || 'None');
@@ -963,7 +1562,7 @@ function renderActive(snap: Snapshot): void {
   // Overview: Metadata
   const metaKv = byId('meta-kv');
   metaKv.replaceChildren();
-  appendKv(metaKv, 'Task ID', st.task_id);
+  appendKv(metaKv, 'Task ID', st.task_id, undefined, st.task_id);
   const spent = st.budget?.spent_usd !== undefined ? Number(st.budget.spent_usd) : null;
   const maxCost = st.budget?.max_cost_usd !== undefined ? Number(st.budget.max_cost_usd) : null;
   let budgetNote = '';
@@ -972,10 +1571,13 @@ function renderActive(snap: Snapshot): void {
   } else if (spent !== null && Number.isFinite(spent) && spent > 0) {
     budgetNote = ` · spent $${spent.toFixed(2)}${st.budget?.accounting_mode ? ` (${st.budget.accounting_mode})` : ''}`;
   }
+  const rwDisplay = st.max_rework !== null && st.max_rework !== undefined && st.max_rework > 0
+    ? `${st.rework_count}/${st.max_rework}`
+    : String(st.rework_count);
   appendKv(
     metaKv,
-    'v3.5.0 Limits',
-    `runs ${st.swarm_runs ?? 0}/${st.max_swarm_runs ?? 7} · rw ${st.rework_count}/${st.max_rework} · rp ${st.replan_count ?? 0}/${st.max_replan ?? 3}${budgetNote}`
+    'v3.6.0 Limits',
+    `runs ${st.swarm_runs ?? 0}/${st.max_swarm_runs ?? 7} · rw ${rwDisplay} · rp ${st.replan_count ?? 0}/${st.max_replan ?? 3}${budgetNote}`
   );
   const auditInScope = Number(st.audit_iteration || 0) === Number(st.iteration || 0);
   const auditStateText = st.audit_valid && auditInScope
@@ -1008,17 +1610,18 @@ function renderActive(snap: Snapshot): void {
     'Branch',
     git.current_branch
       ? `${git.current_branch}${git.branch_mismatch ? ` (expected ${git.expected_branch})` : ''}`
-      : st.branch || '—',
-    git.branch_mismatch ? 'tone-danger' : undefined
+      : st.branch || 'N/A',
+    git.branch_mismatch ? 'tone-danger' : undefined,
+    git.current_branch || st.branch || undefined
   );
-  const commitShort = st.foundation_commit ? st.foundation_commit.slice(0, 10) : (git.invalid_base_commit ? 'INVALID' : '—');
+  const commitShort = st.foundation_commit ? st.foundation_commit.slice(0, 10) : (git.invalid_base_commit ? 'INVALID' : 'N/A');
   appendKv(
     metaKv,
     'Baseline',
     st.foundation_tag ? `${st.foundation_tag} (${commitShort})` : commitShort,
     git.invalid_base_commit ? 'tone-danger' : undefined
   );
-  appendKv(metaKv, 'Model', st.model || '—');
+  appendKv(metaKv, 'Model', st.model || 'N/A');
   if (isSwarm && task.swarm?.workload?.lanes) {
     const wl = task.swarm.workload;
     const w1 = wl.lanes?.['agent-01'];
@@ -1039,7 +1642,7 @@ function renderActive(snap: Snapshot): void {
       );
     }
   }
-  appendKv(metaKv, 'Session', st.session_id || '—');
+  appendKv(metaKv, 'Session', st.session_id || 'N/A');
   appendKv(metaKv, 'Updated', formatShortTime(st.updated_at));
 
   // Overview: Objective
@@ -1077,6 +1680,24 @@ function renderActive(snap: Snapshot): void {
     acList.append(el('li', 'empty-inline', 'No Acceptance Criteria in spec.md yet.'));
   }
   byId('ac-summary').textContent = `${passCount}/${acs.length} PASS`;
+  const acSourceBadge = byId('ac-source-badge');
+  const acSrcIter = task.ac_eval_source_iteration ?? task.spec.ac_eval_source_iteration ?? null;
+  if (acSrcIter !== null && task.selected_iteration !== null && acSrcIter !== task.selected_iteration) {
+    acSourceBadge.hidden = false;
+    acSourceBadge.textContent = `from iter-${String(acSrcIter).padStart(2, '0')}`;
+  } else {
+    acSourceBadge.hidden = true;
+    acSourceBadge.textContent = '';
+  }
+  const acWarnBox = byId('ac-warning-box');
+  const acWarnMsg = task.iteration_data.eval.ac_parse_warning || task.spec.ac_parse_warning || null;
+  if (acWarnMsg) {
+    acWarnBox.hidden = false;
+    acWarnBox.textContent = acWarnMsg;
+  } else {
+    acWarnBox.hidden = true;
+    acWarnBox.textContent = '';
+  }
 
   // Overview: Scope Guard
   const frozenList = byId('frozen-list');
@@ -1089,7 +1710,10 @@ function renderActive(snap: Snapshot): void {
       const violated = git.live_frozen_violations.some((v) =>
         rule.endsWith('/') ? v.startsWith(rule) : v === rule
       );
-      frozenList.append(el('li', `chip${violated ? ' violated' : ''}`, violated ? `⚠ ${rule}` : rule));
+      const li = el('li', `chip${violated ? ' violated' : ''}`);
+      if (violated) li.append(makeWarningSvg());
+      li.append(document.createTextNode(rule));
+      frozenList.append(li);
     }
   }
   byId('scope-summary').textContent =
@@ -1151,7 +1775,7 @@ function renderActive(snap: Snapshot): void {
           parts.push(`Open: ${entry.open_findings.join(', ')}`);
         }
         if (entry.note) parts.push(entry.note);
-        detail = parts.join(' — ');
+        detail = parts.join(': ');
         tone = entry.decision === 'PASS' ? 'success' : entry.decision === 'REJECT' ? 'danger' : 'warning';
       } else if (ev === 'PLAN_APPROVED') {
         title = `Iter ${entry.iteration ?? '?'} · PLAN APPROVED`;
@@ -1165,7 +1789,7 @@ function renderActive(snap: Snapshot): void {
         const parts: string[] = [];
         if (entry.audit_rounds !== undefined) parts.push(`round ${entry.audit_rounds}`);
         if (Array.isArray(entry.issues) && entry.issues.length > 0) parts.push(entry.issues.join('; '));
-        detail = parts.join(' — ');
+        detail = parts.join(': ');
         tone = 'danger';
       } else if (ev === 'EVAL_BLOCKED') {
         title = `Iter ${entry.iteration ?? '?'} · EVAL BLOCKED (${entry.decision || 'LIMIT'})`;
@@ -1174,7 +1798,7 @@ function renderActive(snap: Snapshot): void {
           parts.push(`Open: ${entry.open_findings.join(', ')}`);
         }
         if (entry.note) parts.push(entry.note);
-        detail = parts.join(' — ');
+        detail = parts.join(': ');
         tone = 'danger';
       } else if (ev === 'SWARM_RUN') {
         const sStatus = typeof entry.status === 'string' ? entry.status.toUpperCase() : 'UNKNOWN';
@@ -1229,17 +1853,40 @@ function renderActive(snap: Snapshot): void {
   }
 
   const findingsList = byId('findings-list');
+  const filterCountEl = byId('findings-filter-count');
   findingsList.replaceChildren();
+  const filteredFindings = evalData.findings.filter((f) => {
+    const stU = String(f.status || '').toUpperCase();
+    const sevU = String(f.severity || '').toUpperCase();
+    if (uiState.findingFilter === 'open') return !CLOSED_FINDING_STATUSES.has(stU);
+    if (uiState.findingFilter === 'resolved') return CLOSED_FINDING_STATUSES.has(stU);
+    if (uiState.findingFilter === 'blocking') return ['CRITICAL', 'MAJOR', 'BLOCKER', 'HIGH', 'P0', 'P1'].includes(sevU);
+    return true;
+  });
+  filterCountEl.textContent = evalData.exists ? `${filteredFindings.length}/${evalData.findings.length} shown` : '';
+
   if (!evalData.exists) {
     const empty = el('div', 'card');
-    empty.append(el('p', 'empty-inline', `No eval.md for ${task.iteration_data.name} yet.`));
+    empty.append(
+      el(
+        'p',
+        'empty-inline',
+        task.iteration_data.name
+          ? `No eval.md for ${task.iteration_data.name} yet.`
+          : 'No iterations yet.'
+      )
+    );
     findingsList.append(empty);
   } else if (evalData.findings.length === 0) {
     const empty = el('div', 'card');
     empty.append(el('p', 'empty-inline', 'No findings recorded for this iteration.'));
     findingsList.append(empty);
+  } else if (filteredFindings.length === 0) {
+    const empty = el('div', 'card');
+    empty.append(el('p', 'empty-inline', 'No findings match the selected filter.'));
+    findingsList.append(empty);
   } else {
-    for (const f of evalData.findings) {
+    for (const f of filteredFindings) {
       const card = el('article', 'finding-card');
       const head = el('div', 'finding-head');
       const badges = el('div', 'finding-badges');
@@ -1356,8 +2003,35 @@ function scheduleNextPoll(): void {
     uiState.pollTimer = null;
   }
   if (!uiState.autoPoll || document.hidden) return;
-  const isRunning = Boolean(uiState.snapshot?.task?.lock?.active);
-  const delay = isRunning ? 2500 : uiState.snapshot?.mode === 'active' ? 6000 : 10000;
+  if (uiState.consecutiveErrors > 0) {
+    const backoffMs = Math.min(30000, 3000 * (2 ** Math.max(0, uiState.consecutiveErrors - 1)));
+    uiState.pollTimer = window.setTimeout(() => {
+      void fetchSnapshot();
+    }, backoffMs);
+    return;
+  }
+  const task = uiState.snapshot?.task;
+  const statusUp = String(task?.state?.status || '').toUpperCase();
+  const isTerminal = statusUp === 'PASS' || statusUp === 'REJECT';
+  const agents = task?.swarm?.agents || [];
+  const allLanesTerminal = Boolean(
+    task?.swarm?.enabled &&
+    agents.length > 0 &&
+    agents.every((a) => TERMINAL_LANE_STATUSES.has(String(a.status || '').toUpperCase()) && !a.lock_active)
+  );
+  const hasLiveLock = Boolean(task?.lock?.active) || Boolean(agents.some((a) => a.lock_active));
+  const isHotPhase = !allLanesTerminal && [
+    'SWARM_RUNNING',
+    'OPENCODE_RUNNING',
+    'INTEGRATING',
+    'VERIFYING',
+    'AUDITING',
+    'REPAIRING',
+    'FALLBACK_ACTIVE',
+    'PRIMARY_RETRY',
+    'FAILOVER_CHECKPOINT',
+  ].includes(String(task?.phase?.key || ''));
+  const delay = (hasLiveLock || isHotPhase) ? 1500 : (uiState.snapshot?.mode === 'active' && !isTerminal && !allLanesTerminal) ? 3000 : 8000;
   uiState.pollTimer = window.setTimeout(() => {
     void fetchSnapshot();
   }, delay);
@@ -1371,6 +2045,7 @@ async function fetchSnapshot(): Promise<void> {
   }
   uiState.inFlight = true;
   uiState.pendingRefetch = false;
+  byId('refresh-bar').hidden = false;
   const seq = ++uiState.requestSeq;
   const reqCwd = uiState.selectedCwd;
   const reqTaskId = uiState.selectedTaskId;
@@ -1398,15 +2073,26 @@ async function fetchSnapshot(): Promise<void> {
     }
     if (result?.structuredContent) {
       uiState.latestRenderedSeq = seq;
+      uiState.consecutiveErrors = 0;
+      uiState.lastErrorMsg = null;
+      uiState.lastToastMsg = null;
+      uiState.lastSuccessAt = new Date().toISOString();
+      updateSyncStatusBar();
       renderSnapshot(result.structuredContent as unknown as Snapshot, true);
     }
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    uiState.lastErrorMsg = msg;
     if (seq >= uiState.requestSeq) {
-      const msg = err instanceof Error ? err.message : String(err);
+      uiState.consecutiveErrors += 1;
+      updateSyncStatusBar();
       showToast(`Failed to refresh data: ${msg}`, true);
+    } else {
+      updateSyncStatusBar();
     }
   } finally {
     uiState.inFlight = false;
+    byId('refresh-bar').hidden = true;
     if (uiState.pendingRefetch) {
       uiState.pendingRefetch = false;
       void fetchSnapshot();
@@ -1418,6 +2104,15 @@ async function fetchSnapshot(): Promise<void> {
 
 function bindEvents(): void {
   byId('btn-refresh').addEventListener('click', () => {
+    uiState.consecutiveErrors = 0;
+    uiState.lastToastMsg = null;
+    updateSyncStatusBar();
+    void fetchSnapshot();
+  });
+  byId('btn-retry-sync').addEventListener('click', () => {
+    uiState.consecutiveErrors = 0;
+    uiState.lastToastMsg = null;
+    updateSyncStatusBar();
     void fetchSnapshot();
   });
 
@@ -1502,7 +2197,45 @@ function bindEvents(): void {
     });
   }
 
-  // Log source switcher (lightweight log-only rerender)
+  // Interactive pipeline stepper detail
+  const stepBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-step-btn]'));
+  const stepDetail = byId('step-detail-box');
+  for (const btn of stepBtns) {
+    btn.addEventListener('click', () => {
+      const sNum = Number(btn.dataset.stepBtn);
+      const willClose = uiState.selectedStep === sNum;
+      uiState.selectedStep = willClose ? null : sNum;
+      for (const b of stepBtns) {
+        b.setAttribute('aria-pressed', String(Number(b.dataset.stepBtn) === uiState.selectedStep));
+      }
+      if (uiState.selectedStep === null) {
+        stepDetail.hidden = true;
+        stepDetail.textContent = '';
+      } else {
+        stepDetail.hidden = false;
+        stepDetail.textContent = STEP_DETAILS[uiState.selectedStep] || '';
+      }
+    });
+  }
+
+  // Findings severity/status filter chips
+  const filterBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-finding-filter]'));
+  for (const btn of filterBtns) {
+    btn.addEventListener('click', () => {
+      const f = (btn.dataset.findingFilter || 'all') as 'all' | 'open' | 'blocking' | 'resolved';
+      uiState.findingFilter = f;
+      for (const b of filterBtns) {
+        const active = b.dataset.findingFilter === f;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
+      }
+      if (uiState.snapshot?.mode === 'active' && uiState.snapshot.task) {
+        renderActive(uiState.snapshot);
+      }
+    });
+  }
+
+  // Log source switcher (quick pills + grouped select + line search)
   const logButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#log-source-pills [data-log]'));
   for (const btn of logButtons) {
     btn.addEventListener('click', () => {
@@ -1513,6 +2246,17 @@ function bindEvents(): void {
       renderLogViewer();
     });
   }
+  byId<HTMLSelectElement>('log-source-select').addEventListener('change', (ev) => {
+    const key = (ev.target as HTMLSelectElement).value as LogKey;
+    if (!key) return;
+    uiState.activeLog = key;
+    syncLogPillSelection();
+    renderLogViewer();
+  });
+  byId<HTMLInputElement>('log-search-input').addEventListener('input', (ev) => {
+    uiState.logQuery = (ev.target as HTMLInputElement).value || '';
+    renderLogViewer();
+  });
 
   // Wrap toggle
   const wrapBtn = byId<HTMLButtonElement>('btn-wrap');
@@ -1523,15 +2267,42 @@ function bindEvents(): void {
   });
 
   // Copy log
-  byId('btn-copy-log').addEventListener('click', async () => {
-    const text = byId('log-viewer').textContent || '';
-    try {
-      await navigator.clipboard.writeText(text);
-      showToast('Log copied to clipboard.');
-    } catch {
-      showToast('Clipboard is not available in this context.', true);
-    }
+  byId('btn-copy-log').addEventListener('click', () => {
+    const viewer = byId('log-viewer');
+    void copyTextWithFallback(viewer.textContent || '', byId('btn-copy-log'), viewer);
   });
+
+  // Paste manual path
+  const pasteBtn = document.getElementById('btn-paste-path');
+  if (pasteBtn) {
+    pasteBtn.addEventListener('click', () => {
+      void pasteTextWithFallback(manualInput, pasteBtn);
+    });
+  }
+
+  // Copy findings summary
+  const copyFindingsBtn = document.getElementById('btn-copy-findings');
+  if (copyFindingsBtn) {
+    copyFindingsBtn.addEventListener('click', () => {
+      const fList = uiState.snapshot?.task?.iteration_data?.eval?.findings || [];
+      const text = fList.length > 0
+        ? fList.map((f) => `${f.id} [${f.severity}/${f.status}] ${f.location || '-'}: ${f.description || ''}`).join('\n')
+        : (byId('findings-list').textContent || '');
+      void copyTextWithFallback(text, copyFindingsBtn, byId('findings-list'));
+    });
+  }
+
+  // Copy diff stat & changed files
+  const copyDiffBtn = document.getElementById('btn-copy-diff');
+  if (copyDiffBtn) {
+    copyDiffBtn.addEventListener('click', () => {
+      const g = uiState.snapshot?.task?.git;
+      const parts: string[] = [];
+      if (g?.diff_stat) parts.push(g.diff_stat);
+      if (g?.files?.length) parts.push(g.files.map((f) => `${f.status} ${f.path}`).join('\n'));
+      void copyTextWithFallback(parts.join('\n\n') || byId('diff-stat-pre').textContent || '', copyDiffBtn, byId('diff-stat-pre'));
+    });
+  }
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && uiState.autoPoll) {
@@ -1540,10 +2311,16 @@ function bindEvents(): void {
       scheduleNextPoll();
     }
   });
+  window.addEventListener('focus', () => {
+    if (!document.hidden && uiState.autoPoll) {
+      void fetchSnapshot();
+    }
+  });
 }
 
 async function init(): Promise<void> {
   bindEvents();
+  ensureCountdownTimer();
 
   // Register handlers BEFORE connect() so no initial notification is missed.
   app.ontoolinput = ({ arguments: args }) => {
@@ -1586,8 +2363,12 @@ async function init(): Promise<void> {
     applyHostContext(ctx);
   };
 
-  await app.connect();
-  applyHostContext(app.getHostContext());
+  try {
+    await app.connect();
+    applyHostContext(app.getHostContext());
+  } catch (err) {
+    showToast(`Host connection warning: ${err instanceof Error ? err.message : String(err)}`, true);
+  }
 
   // Fallback fetch if toolresult hasn't arrived quickly
   window.setTimeout(() => {
@@ -1597,9 +2378,24 @@ async function init(): Promise<void> {
   }, 500);
 }
 
-init().catch((err) => {
-  byId('loading-view').hidden = true;
-  byId('standby-view').hidden = false;
-  byId('standby-title').textContent = 'Failed to connect to MCP host';
-  byId('standby-desc').textContent = err instanceof Error ? err.message : String(err);
-});
+export {
+  bindEvents,
+  compactPath,
+  copyTextWithFallback,
+  formatFriendlyStatus,
+  pasteTextWithFallback,
+  renderSnapshot,
+  scheduleNextPoll,
+  selectTab,
+  uiState,
+  updateSyncStatusBar,
+};
+
+if (!(globalThis as Record<string, unknown>).__DUO_TEST_NO_AUTO_INIT__) {
+  init().catch((err) => {
+    byId('loading-view').hidden = true;
+    byId('standby-view').hidden = false;
+    byId('standby-title').textContent = 'Failed to connect to MCP host';
+    byId('standby-desc').textContent = err instanceof Error ? err.message : String(err);
+  });
+}

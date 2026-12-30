@@ -54,37 +54,39 @@ export function worktreeDirFor(taskDir, lane) {
   return path.join(taskDir, 'worktrees', assertValidLane(lane));
 }
 
-function unlinkWorktreeNodeModules(worktreeDir) {
+function unlinkWorktreeDependencies(worktreeDir) {
   if (!worktreeDir) return;
-  const nm = path.join(worktreeDir, 'node_modules');
-  try {
-    const stat = fs.lstatSync(nm);
-    if (stat.isSymbolicLink()) {
-      try {
-        fs.unlinkSync(nm);
-      } catch {
-        fs.rmdirSync(nm);
+  for (const dirName of ['node_modules', '.venv']) {
+    const target = path.join(worktreeDir, dirName);
+    try {
+      const stat = fs.lstatSync(target);
+      if (stat.isSymbolicLink()) {
+        try {
+          fs.unlinkSync(target);
+        } catch {
+          fs.rmdirSync(target);
+        }
       }
+    } catch {
+      // Missing or inaccessible link — ignore safely
     }
-  } catch {
-    // Missing or inaccessible link — ignore safely
   }
 }
 
-export function linkWorktreeDependencies(repoCwd, worktreeDir) {
-  const src = path.join(repoCwd, 'node_modules');
+function linkSingleWorktreeDir(repoCwd, worktreeDir, dirName) {
+  const src = path.join(repoCwd, dirName);
   try {
     const srcStat = fs.lstatSync(src);
     if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
-      return { linked: false, reason: 'no_source_node_modules' };
+      return { linked: false, reason: `no_source_${dirName}` };
     }
   } catch {
-    return { linked: false, reason: 'no_source_node_modules' };
+    return { linked: false, reason: `no_source_${dirName}` };
   }
-  if (runGit(repoCwd, ['ls-files', '--error-unmatch', 'node_modules']).ok) {
-    return { linked: false, reason: 'tracked_node_modules' };
+  if (runGit(repoCwd, ['ls-files', '--error-unmatch', dirName]).ok) {
+    return { linked: false, reason: `tracked_${dirName}` };
   }
-  const dst = path.join(worktreeDir, 'node_modules');
+  const dst = path.join(worktreeDir, dirName);
   try {
     fs.lstatSync(dst);
     return { linked: false, reason: 'exists' };
@@ -97,6 +99,30 @@ export function linkWorktreeDependencies(repoCwd, worktreeDir) {
   } catch (err) {
     return { linked: false, error: err?.message || String(err) };
   }
+}
+
+export function linkWorktreeDependencies(repoCwd, worktreeDir, { linkNodeModules = true, linkVenv = true } = {}) {
+  const details = {};
+  const linkedDirs = [];
+  if (linkNodeModules) {
+    const nm = linkSingleWorktreeDir(repoCwd, worktreeDir, 'node_modules');
+    details.node_modules = nm;
+    if (nm.linked) linkedDirs.push('node_modules');
+  }
+  if (linkVenv) {
+    const venv = linkSingleWorktreeDir(repoCwd, worktreeDir, '.venv');
+    details['.venv'] = venv;
+    if (venv.linked) linkedDirs.push('.venv');
+  }
+  const primary = details.node_modules || details['.venv'] || { linked: false, reason: 'disabled' };
+  return {
+    linked: linkedDirs.length > 0,
+    linkedDirs,
+    details,
+    ...(primary.src ? { src: primary.src, dst: primary.dst } : {}),
+    ...(linkedDirs.length === 0 && primary.reason ? { reason: primary.reason } : {}),
+    ...(linkedDirs.length === 0 && primary.error ? { error: primary.error } : {}),
+  };
 }
 
 function isSafeWorktreeRemovalTarget(repoCwd, worktreeDir, { taskDir = null } = {}) {
@@ -135,8 +161,8 @@ export function removeWorktree(repoCwd, worktreeDir, branchName = null, { delete
   const existed = Boolean(worktreeDir) && pathExistsNoFollow(worktreeDir);
   let removeError = null;
   if (existed) {
-    // Always unlink junction/symlink BEFORE walking permissions or removing worktree
-    unlinkWorktreeNodeModules(worktreeDir);
+    // Always unlink dependency junctions/symlinks (node_modules, .venv) BEFORE walking permissions or removing worktree
+    unlinkWorktreeDependencies(worktreeDir);
     restoreWorktreePermissions(worktreeDir);
     const rm = runGit(repoCwd, ['worktree', 'remove', '--force', worktreeDir]);
     if (!rm.ok && pathExistsNoFollow(worktreeDir)) {
@@ -171,7 +197,7 @@ export function removeWorktree(repoCwd, worktreeDir, branchName = null, { delete
   };
 }
 
-export function ensureAgentWorktree(repoCwd, taskDir, taskId, lane, baseCommit, { clean = false, linkDeps = true } = {}) {
+export function ensureAgentWorktree(repoCwd, taskDir, taskId, lane, baseCommit, { clean = false, linkDeps = true, linkVenv = linkDeps } = {}) {
   if (!baseCommit || typeof baseCommit !== 'string' || baseCommit.startsWith('-')) {
     return { ok: false, error: 'Missing or invalid baseline commit SHA for worktree creation' };
   }
@@ -194,7 +220,9 @@ export function ensureAgentWorktree(repoCwd, taskDir, taskId, lane, baseCommit, 
       runGit(repoCwd, ['merge-base', '--is-ancestor', baseCommit, headRes.stdout]).ok
     );
     if (onExpectedBranch && isAncestor) {
-      const deps = linkDeps ? linkWorktreeDependencies(repoCwd, worktreeDir) : { linked: false, reason: 'disabled' };
+      const deps = (linkDeps || linkVenv)
+        ? linkWorktreeDependencies(repoCwd, worktreeDir, { linkNodeModules: Boolean(linkDeps), linkVenv: Boolean(linkVenv) })
+        : { linked: false, linkedDirs: [], reason: 'disabled' };
       return {
         ok: true,
         reused: true,
@@ -203,6 +231,7 @@ export function ensureAgentWorktree(repoCwd, taskDir, taskId, lane, baseCommit, 
         headCommit: headRes.stdout,
         baseCommit,
         depsLinked: Boolean(deps.linked),
+        linkedDirs: deps.linkedDirs || [],
       };
     }
   }
@@ -231,7 +260,9 @@ export function ensureAgentWorktree(repoCwd, taskDir, taskId, lane, baseCommit, 
     };
   }
 
-  const deps = linkDeps ? linkWorktreeDependencies(repoCwd, worktreeDir) : { linked: false, reason: 'disabled' };
+  const deps = (linkDeps || linkVenv)
+    ? linkWorktreeDependencies(repoCwd, worktreeDir, { linkNodeModules: Boolean(linkDeps), linkVenv: Boolean(linkVenv) })
+    : { linked: false, linkedDirs: [], reason: 'disabled' };
   return {
     ok: true,
     reused: false,
@@ -240,6 +271,7 @@ export function ensureAgentWorktree(repoCwd, taskDir, taskId, lane, baseCommit, 
     headCommit: headCheck.stdout,
     baseCommit,
     depsLinked: Boolean(deps.linked),
+    linkedDirs: deps.linkedDirs || [],
   };
 }
 

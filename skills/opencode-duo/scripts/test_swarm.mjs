@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * test_swarm.mjs — End-to-end tests for opencode-duo v3.5.0 Restricted Parallel Swarm.
+ * test_swarm.mjs — End-to-end tests for opencode-duo v3.6.0 Restricted Parallel Swarm.
  * Tests real Git repos, real Git worktrees, OS read-only protection, atomic 9-model queue,
  * batch checkpoints, repair=3, model_switch=3, checkpoint reset on timeout/stall/404,
  * task-level rework/replan/swarm_runs caps, Ollama qwen3:4b MCP enricher, and Integration Gate.
@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import {
   assertSafeChildPath,
   auditWorktreeChanges,
+  buildBalancedBatches,
   computeOwnershipDigest,
   detectCrossLaneImports,
   evaluateSwarmWorkload,
@@ -28,16 +29,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const RUNNER = path.join(__dirname, 'opencode_runner.mjs');
 const A1_PRIMARY = 'opencode/deepseek-v4.1-flash-free';
-const A2_PRIMARY = 'opencode/mimo-v2.6-flash-free';
+const A2_PRIMARY = 'opencode/muse-ember-1.1-free';
 const QUEUE_MODELS = [
-  'opencode/hy4-flash-free',
   'opencode/big-pickle',
+  'opencode/mimo-v2.6-flash-free',
+  'opencode/hy4-flash-free',
+  'opencode/iceman-free',
   'opencode/flint-v1.1-free',
   'opencode/nemotron-3.5-super-vl-free',
-  'opencode/muse-ember-1.1-free',
   'opencode/nemotron-3.5-lightning-free',
   'opencode/subq-savant-1.4-free',
-  'opencode/iceman-free',
 ];
 const ALL_MODELS = [A1_PRIMARY, A2_PRIMARY, ...QUEUE_MODELS];
 const IS_WIN = process.platform === 'win32';
@@ -118,6 +119,15 @@ const scenarios = JSON.parse(fs.readFileSync(scenarioFile, 'utf8'));
 const laneSteps = scenarios[lane] || [{ exitCode: 0 }];
 const step = laneSteps[Math.min(laneCalls, laneSteps.length - 1)];
 
+const writeStepEdit = () => {
+  if (step.editFile) {
+    const full = path.join(cwd, step.editFile);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    if (step.appendContent) fs.appendFileSync(full, step.appendContent, 'utf8');
+    else fs.writeFileSync(full, step.editContent ?? '// edited\\n', 'utf8');
+  }
+};
+
 const finish = () => {
   if (step.checkReadOnlyFile) {
     const target = path.join(cwd, step.checkReadOnlyFile);
@@ -135,12 +145,7 @@ const finish = () => {
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, step.forceEditContent ?? '// forced\\n', 'utf8');
   }
-  if (step.editFile) {
-    const full = path.join(cwd, step.editFile);
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    if (step.appendContent) fs.appendFileSync(full, step.appendContent, 'utf8');
-    else fs.writeFileSync(full, step.editContent ?? '// edited\\n', 'utf8');
-  }
+  if (!step.editBeforeSleep) writeStepEdit();
   if (step.deleteFile) {
     const full = path.join(cwd, step.deleteFile);
     try { fs.chmodSync(full, 0o644); } catch {}
@@ -152,6 +157,7 @@ const finish = () => {
   process.exit(step.exitCode ?? 0);
 };
 
+if (step.editBeforeSleep) writeStepEdit();
 if (step.sleepMs) setTimeout(finish, step.sleepMs);
 else finish();
 `;
@@ -283,13 +289,13 @@ try {
     });
     const res = runRunner(['run', '--cwd', t.repoDir, '--task', 'S2-A1-FALLBACK', '--retry-delay-ms', '10'], t.env);
     assert.equal(res.exitCode, 0, JSON.stringify(res.json));
-    assert.equal(res.json.agents['agent-01'].active_model, 'opencode/hy4-flash-free');
+    assert.equal(res.json.agents['agent-01'].active_model, 'opencode/big-pickle');
     assert.equal(res.json.agents['agent-01'].used_fallback, true);
     assert.equal(res.json.agents['agent-02'].active_model, A2_PRIMARY);
     assert.equal(res.json.agents['agent-02'].used_fallback, false);
     assert.ok(fs.existsSync(path.join(t.taskDir, 'agent-01', 'iter-01', 'recovery.md')));
     t.cleanup();
-    console.log('PASS S2: Agent 01 fallback to Hy4 Flash while Agent 02 stays on MiMo');
+    console.log('PASS S2: Agent 01 fallback to Big Pickle while Agent 02 stays on Muse Ember 1.1');
   }
 
   // S3: MiMo fails -> Agent 02 falls back from queue; Agent 01 unaffected on DeepSeek
@@ -308,7 +314,7 @@ try {
     const res = runRunner(['run', '--cwd', t.repoDir, '--task', 'S3-A2-FALLBACK', '--retry-delay-ms', '10'], t.env);
     assert.equal(res.exitCode, 0, JSON.stringify(res.json));
     assert.equal(res.json.agents['agent-01'].active_model, A1_PRIMARY);
-    assert.equal(res.json.agents['agent-02'].active_model, 'opencode/hy4-flash-free');
+    assert.equal(res.json.agents['agent-02'].active_model, 'opencode/big-pickle');
     assert.equal(res.json.agents['agent-02'].retry_count, 1);
     t.cleanup();
     console.log('PASS S3: Agent 02 retries 1x then falls back while Agent 01 stays on DeepSeek');
@@ -530,7 +536,7 @@ try {
     assert.equal(r3.json.agents['agent-02'].status, 'READY');
     t3.cleanup();
 
-    // S12d: Doctor refuses single-model setup (dual_lane_ready: false) & reports decoupled agy_fast metadata
+    // S12d: Doctor refuses single-model setup (dual_lane_ready: false) & reports decoupled agy_fast + pakai (sistem) metadata
     const docSingle = runRunner(['doctor', '--cwd', tmpRoot, '--skip-ollama'], {
       OPENCODE_BIN: mockBin,
       MOCK_MODELS: JSON.stringify([A1_PRIMARY]),
@@ -538,9 +544,38 @@ try {
     assert.equal(docSingle.exitCode, 127);
     assert.equal(docSingle.json.dual_lane_ready, false);
     assert.equal(docSingle.json.agy_fast?.decoupled, true);
+    assert.equal(docSingle.json.pakai?.decoupled, true);
+    assert.equal(docSingle.json.pakai?.pack, 'sistem');
+    assert.equal(docSingle.json.pakai?.lazy_load, true);
+
+    // S12d-pakai: Missing PAKAI_INDEX never blocks doctor readiness
+    const missingPakaiPath = path.join(tmpRoot, 'does-not-exist-INDEX.md');
+    const docMissingPakai = runRunner(['doctor', '--cwd', tmpRoot, '--skip-ollama'], {
+      OPENCODE_BIN: mockBin,
+      MOCK_MODELS: JSON.stringify([A1_PRIMARY]),
+      PAKAI_INDEX: missingPakaiPath,
+    });
+    assert.equal(docMissingPakai.exitCode, 127);
+    assert.equal(docMissingPakai.json.dual_lane_ready, false);
+    assert.equal(docMissingPakai.json.pakai?.decoupled, true);
+    assert.equal(docMissingPakai.json.pakai?.pack, 'sistem');
+    assert.equal(docMissingPakai.json.pakai?.lazy_load, true);
+    assert.notEqual(docMissingPakai.json.pakai?.index_source, 'env');
+    assert.equal(/pakai/i.test(docMissingPakai.json.hint || ''), false, 'Missing PAKAI_INDEX must never be reported as a doctor blocker');
 
     // S12e: Existing root `.duo-loop/<TASK-ID>/.lock` blocks concurrent swarm runs (exit 5)
     const tLock = setupSwarm(tmpRoot, mockBin, 'S12-ROOT-LOCK');
+    const docReadyWithMissingPakai = runRunner(['doctor', '--cwd', tLock.repoDir, '--skip-ollama'], {
+      OPENCODE_BIN: mockBin,
+      MOCK_MODELS: JSON.stringify([A1_PRIMARY, A2_PRIMARY]),
+      PAKAI_INDEX: missingPakaiPath,
+    });
+    assert.equal(docReadyWithMissingPakai.exitCode, 0, JSON.stringify(docReadyWithMissingPakai.json));
+    assert.equal(docReadyWithMissingPakai.json.ready, true);
+    assert.equal(docReadyWithMissingPakai.json.pakai?.pack, 'sistem');
+    assert.equal(docReadyWithMissingPakai.json.pakai?.decoupled, true);
+    assert.equal(docReadyWithMissingPakai.json.pakai?.lazy_load, true);
+    assert.notEqual(docReadyWithMissingPakai.json.pakai?.index_source, 'env');
     const rootLockFile = path.join(tLock.taskDir, '.lock');
     fs.writeFileSync(rootLockFile, JSON.stringify({ pid: process.pid, owner: 'swarm' }), 'utf8');
     const rLocked = runRunner(['run', '--cwd', tLock.repoDir, '--task', 'S12-ROOT-LOCK', '--retry-delay-ms', '10'], tLock.env);
@@ -556,7 +591,7 @@ try {
     assert.equal(fs.existsSync(rootLockFile), false, 'Root .lock must be released cleanly after swarm finishes');
     tLock.cleanup();
 
-    console.log('PASS S12: Prose-only guard, global auth STOP (43), queue exhaustion preservation, dual-lane doctor, agy_fast metadata, root .lock');
+    console.log('PASS S12: Prose-only guard, global auth STOP (43), queue exhaustion preservation, dual-lane doctor, agy_fast + pakai (sistem) metadata, root .lock');
   }
 
   // S13: Evidence guard for REWORK — reject missing/speculative/locationless findings, accept verified evidence
@@ -781,10 +816,10 @@ try {
       assert.equal(r.exitCode, 0, JSON.stringify(r.json));
       assert.equal(r.json.workload.status, 'BALANCED');
       assert.equal(r.json.workload.lanes['agent-01'].share_pct, 50);
-      assert.equal(r.json.workload.recommended_timeout_sec, 180);
+      assert.equal(r.json.workload.recommended_timeout_sec, 360);
     }
 
-    console.log('PASS S15: Hybrid Workload Guard (overload, skew+override, cross-lane import, adaptive 180s timeout)');
+    console.log('PASS S15: Hybrid Workload Guard (overload, skew+override, cross-lane import, adaptive 360s timeout)');
   }
 
   // S16: Stall / Inactivity Timeout triggers immediate failover well before wall timeout
@@ -806,7 +841,7 @@ try {
     ], t.env);
     const elapsed = Date.now() - t0;
     assert.equal(res.exitCode, 0, JSON.stringify(res.json));
-    assert.equal(res.json.agents['agent-01'].active_model, 'opencode/hy4-flash-free');
+    assert.equal(res.json.agents['agent-01'].active_model, 'opencode/big-pickle');
     assert.equal(res.json.agents['agent-01'].last_category, 'STALL_TIMEOUT');
     assert.equal(res.json.agents['agent-01'].failover_count, 1);
     assert.ok(elapsed < 12000, `Expected stall timeout well before 20s wall timeout, got ${elapsed}ms`);
@@ -827,7 +862,7 @@ try {
     });
     const r1 = runRunner(['run', '--cwd', t.repoDir, '--task', 'S17-COOLDOWN', '--retry-delay-ms', '10'], t.env);
     assert.equal(r1.exitCode, 0, JSON.stringify(r1.json));
-    assert.equal(r1.json.agents['agent-02'].active_model, 'opencode/hy4-flash-free');
+    assert.equal(r1.json.agents['agent-02'].active_model, 'opencode/big-pickle');
 
     const findingsFile = path.join(t.taskDir, 'iter-01', 'findings.md');
     fs.mkdirSync(path.dirname(findingsFile), { recursive: true });
@@ -838,15 +873,15 @@ try {
       '| F-01 | MAJOR | OPEN | agent-02 | `src/a2.js:1` | Wrong return | `node test` returned 2 instead of 9 |',
     ].join('\n'), 'utf8');
 
-    // Default 600s cooldown keeps Hy4 Flash active
+    // Default 600s cooldown keeps Big Pickle active
     const evCd = runRunner(['eval-update', '--cwd', t.repoDir, '--task', 'S17-COOLDOWN', '--decision', 'REWORK', '--agents', 'agent-02', '--open-findings', 'F-01'], t.env);
     assert.equal(evCd.exitCode, 0, JSON.stringify(evCd.json));
-    assert.equal(evCd.json.active_models['agent-02'], 'opencode/hy4-flash-free');
+    assert.equal(evCd.json.active_models['agent-02'], 'opencode/big-pickle');
 
-    // --keep-active-model overrides cooldown=0 and keeps Hy4 Flash
+    // --keep-active-model overrides cooldown=0 and keeps Big Pickle
     const evKeep = runRunner(['eval-update', '--cwd', t.repoDir, '--task', 'S17-COOLDOWN', '--decision', 'REWORK', '--agents', 'agent-02', '--open-findings', 'F-01', '--primary-cooldown-sec', '0', '--keep-active-model'], t.env);
     assert.equal(evKeep.exitCode, 0, JSON.stringify(evKeep.json));
-    assert.equal(evKeep.json.active_models['agent-02'], 'opencode/hy4-flash-free');
+    assert.equal(evKeep.json.active_models['agent-02'], 'opencode/big-pickle');
 
     // cooldown=0 without --keep-active-model resets back to MiMo primary
     const evReset = runRunner(['eval-update', '--cwd', t.repoDir, '--task', 'S17-COOLDOWN', '--decision', 'REWORK', '--agents', 'agent-02', '--open-findings', 'F-01', '--primary-cooldown-sec', '0'], t.env);
@@ -989,7 +1024,7 @@ try {
     // S21b: doctor requires BOTH primaries (not just 2 fallback models), allows all 9 fallbacks UNAVAILABLE
     const docMissingPrimary = runRunner(['doctor', '--cwd', rRepo, '--skip-ollama'], {
       OPENCODE_BIN: mockBin,
-      MOCK_MODELS: JSON.stringify([A1_PRIMARY, 'opencode/hy4-flash-free', 'opencode/big-pickle']),
+      MOCK_MODELS: JSON.stringify([A1_PRIMARY, 'opencode/big-pickle', 'opencode/mimo-v2.6-flash-free']),
     });
     assert.equal(docMissingPrimary.exitCode, 127);
     assert.equal(docMissingPrimary.json.primaries_ready, false);
@@ -1687,12 +1722,21 @@ try {
       assert.equal(lastChatBody?.think, false);
       assert.equal(lastChatBody?.keep_alive, '10m');
       assert.equal(lastChatBody?.options?.num_ctx, 6144);
-      assert.equal(lastChatBody?.options?.num_predict, 2048);
+      assert.equal(lastChatBody?.options?.num_predict, 1024);
       assert.equal(lastChatBody?.options?.temperature, 0.0);
       assert.equal(lastChatBody?.options?.repeat_penalty, 1.1);
-      assert.equal(lastChatBody?.options?.num_gpu, undefined, 'num_gpu=auto must omit options.num_gpu');
+      assert.equal(lastChatBody?.options?.num_gpu, 34, 'default num_gpu must be 34 when OLLAMA_NUM_GPU is unset');
       assert.deepEqual(lastChatBody?.format?.required, ['summary', 'interfaces_and_dependencies', 'constraints_risks_unknowns', 'suggested_split_hints']);
       assert.equal(lastChatBody?.format?.type, 'object');
+
+      // Explicit OLLAMA_NUM_GPU=auto must omit options.num_gpu
+      lastChatBody = null;
+      const enAuto = await runRunnerAsync([
+        'enrich', '--cwd', tEn.repoDir, '--task', 'S32-ENRICH',
+        '--entry-files', 'src/a1.js', '--ollama-host', ollamaUrl,
+      ], { ...tEn.env, OLLAMA_NUM_GPU: 'auto' });
+      assert.equal(enAuto.exitCode, 0, JSON.stringify(enAuto.json));
+      assert.equal(lastChatBody?.options?.num_gpu, undefined, 'OLLAMA_NUM_GPU=auto must omit options.num_gpu');
 
       // Direct stdio MCP JSON-RPC check with progressToken notifications
       const enricherPath = path.resolve(__dirname, '..', '..', '..', 'context-enricher', 'server.mjs');
@@ -1724,15 +1768,21 @@ try {
         setTimeout(() => { clearInterval(check); resolve(); }, 5000);
       });
       mcpChild.kill();
-      assert.equal(responses.find((r) => r.id === 1)?.result?.serverInfo?.version, '3.5.0');
+      assert.equal(responses.find((r) => r.id === 1)?.result?.serverInfo?.version, '3.6.0');
       assert.equal(responses.find((r) => r.id === 2)?.result?.tools?.[0]?.name, 'enrich_task_context');
       assert.equal(responses.find((r) => r.id === 3)?.result?.isError, false);
       assert.ok(responses.find((r) => r.id === 3)?.result?.structuredContent?.briefing?.includes('Mock qwen3:4b-instruct briefing'));
       assert.ok(responses.some((r) => r.method === 'notifications/progress' && r.params?.progressToken === 'p-tok-1'), 'Expected MCP progress notifications');
 
-      // Verify pre-Phase-2 unload helper sends keep_alive: 0
-      const { unloadOllamaModel } = await import(new URL('../../../context-enricher/server.mjs', import.meta.url).href);
-      const uRes = await unloadOllamaModel({ host: ollamaUrl, model: 'qwen3:4b-instruct' });
+      // Verify token-budget constants & pre-Phase-2 unload helper sends keep_alive: 0
+      const enricherMod = await import(new URL('../../../context-enricher/server.mjs', import.meta.url).href);
+      assert.equal(enricherMod.DEFAULT_NUM_CTX, 6144);
+      assert.equal(enricherMod.DEFAULT_NUM_PREDICT, 1024);
+      assert.equal(enricherMod.PROMPT_OVERHEAD_TOKENS, 512);
+      assert.equal(enricherMod.MAX_PROMPT_TOKENS, 4608);
+      assert.equal(enricherMod.MAX_CHUNK_CONTENT_TOKENS, 4008);
+      assert.equal(enricherMod.DEFAULT_NUM_GPU, 34);
+      const uRes = await enricherMod.unloadOllamaModel({ host: ollamaUrl, model: 'qwen3:4b-instruct' });
       assert.equal(uRes.ok, true);
       assert.equal(unloadCalled, true, 'Expected keep_alive:0 unload request');
     } finally {
@@ -3057,7 +3107,139 @@ try {
     console.log('PASS S51: OCR delegate-only doctor checks (missing/ok/err, OCR_BIN no-fallback) & legacy/v3.5 audit-report compatibility');
   }
 
-  console.log('\nPASS: All 51 Restricted Parallel Swarm v3.5.0 scenarios succeeded.');
+  // S52 (v3.6.0 T1): Smart Timeout Preservation keeps valid syntax-clean edits on TIMEOUT (reset=false)
+  {
+    const t = setupSwarm(tmpRoot, mockBin, 'S52-SMART-PRESERVE');
+    t.setScenario({
+      'agent-01': [
+        { exitCode: 0, editFile: 'src/a1.js', editContent: 'export const a1 = () => 52;\n', editBeforeSleep: true, sleepMs: 5000 },
+        { exitCode: 0, stdout: jText('s52_a1_fb', 'verified preserved valid edit without rewrite') },
+      ],
+      'agent-02': [
+        { exitCode: 0, editFile: 'src/a2.js', editContent: 'export const a2 = () => 2;\n' },
+      ],
+    });
+    const res = runRunner([
+      'run', '--cwd', t.repoDir, '--task', 'S52-SMART-PRESERVE',
+      '--timeout-sec', '2', '--stall-timeout-sec', '0', '--retry-delay-ms', '10', '--allow-no-change',
+    ], t.env);
+    assert.equal(res.exitCode, 0, JSON.stringify(res.json));
+    assert.equal(res.json.agents['agent-01'].checkpoint_resets, 0, 'Valid edits on TIMEOUT must NOT reset worktree');
+    const recoveryMd = fs.readFileSync(path.join(t.taskDir, 'agent-01', 'iter-01', 'recovery.md'), 'utf8');
+    assert.ok(recoveryMd.includes('Smart Timeout Preserved:** `true`'), `Expected Smart Timeout Preserved in recovery.md:\n${recoveryMd}`);
+    assert.ok(fs.readFileSync(path.join(t.repoDir, 'src', 'a1.js'), 'utf8').includes('52'), 'Preserved edit must survive into final integration');
+    t.cleanup();
+    console.log('PASS S52 (T1): Smart Timeout Preservation keeps valid edits intact on TIMEOUT');
+  }
+
+  // S53 (v3.6.0 T2): TIMEOUT with broken syntax resets cleanly to lastCheckpointSha (reset=true)
+  {
+    const t = setupSwarm(tmpRoot, mockBin, 'S53-BROKEN-RESET');
+    t.setScenario({
+      'agent-01': [
+        { exitCode: 0, editFile: 'src/a1.js', editContent: 'export const broken = (;\n', editBeforeSleep: true, sleepMs: 5000 },
+        { exitCode: 0, editFile: 'src/a1.js', editContent: 'export const a1 = () => 53;\n', stdout: jText('s53_a1_fb', 'cleanly rewritten after reset') },
+      ],
+      'agent-02': [
+        { exitCode: 0, editFile: 'src/a2.js', editContent: 'export const a2 = () => 2;\n' },
+      ],
+    });
+    const res = runRunner([
+      'run', '--cwd', t.repoDir, '--task', 'S53-BROKEN-RESET',
+      '--timeout-sec', '1', '--stall-timeout-sec', '0', '--retry-delay-ms', '10',
+    ], t.env);
+    assert.equal(res.exitCode, 0, JSON.stringify(res.json));
+    assert.equal(res.json.agents['agent-01'].checkpoint_resets, 1, 'Broken syntax on TIMEOUT must reset to checkpoint');
+    const recoveryMd = fs.readFileSync(path.join(t.taskDir, 'agent-01', 'iter-01', 'recovery.md'), 'utf8');
+    assert.ok(recoveryMd.includes('Reset Performed:** `true`'), `Expected Reset Performed in recovery.md:\n${recoveryMd}`);
+    assert.ok(recoveryMd.includes('Smart Timeout Preserved:** `false`'));
+    t.cleanup();
+    console.log('PASS S53 (T2): TIMEOUT with broken syntax triggers checkpoint reset');
+  }
+
+  // S54 (v3.6.0 T3): Phase-Ordered Auto Batching puts impl (scripts/a.py) before tests (tests/test_a.py) even when test stub has more LOC
+  {
+    const batchRepo = path.join(tmpRoot, 's54-batch-order');
+    fs.mkdirSync(path.join(batchRepo, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(batchRepo, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(batchRepo, 'scripts', 'a.py'), Array(20).fill('x = 1').join('\n') + '\n', 'utf8');
+    fs.writeFileSync(path.join(batchRepo, 'tests', 'test_a.py'), Array(80).fill('def test_x(): assert True').join('\n') + '\n', 'utf8');
+    const plan = buildBalancedBatches(['tests/test_a.py', 'scripts/a.py'], { repoCwd: batchRepo, batchMode: 'auto' });
+    assert.equal(plan.source, 'auto_balanced');
+    assert.equal(plan.batches.length, 2);
+    assert.deepEqual(plan.batches[0].editable_files, ['scripts/a.py'], 'Impl file MUST be in batch-01');
+    assert.deepEqual(plan.batches[1].editable_files, ['tests/test_a.py'], 'Test file MUST be in batch-02');
+    console.log('PASS S54 (T3): Phase-Ordered Auto Batching places impl before tests regardless of stub LOC');
+  }
+
+  // S55 (v3.6.0 T4): init --overwrite cleans stale runtime artifacts while preserving plan files
+  {
+    const t = setupSwarm(tmpRoot, mockBin, 'S55-OVERWRITE-CLEAN');
+    const staleIterDir = path.join(t.taskDir, 'agent-01', 'iter-01');
+    fs.mkdirSync(staleIterDir, { recursive: true });
+    fs.writeFileSync(path.join(staleIterDir, 'batch-progress.md'), '# STALE PROGRESS\n', 'utf8');
+    fs.writeFileSync(path.join(t.taskDir, 'agent-01', 'model-switch.log'), 'STALE SWITCH LOG\n', 'utf8');
+    fs.writeFileSync(path.join(t.taskDir, 'runner', 'peer-context-agent-01.md'), '# STALE PEER\n', 'utf8');
+    const ownPath = path.join(t.taskDir, 'ownership.json');
+    const ifPath = path.join(t.taskDir, 'interfaces.md');
+    // Failed init --overwrite with invalid ownership must NOT wipe stale runtime artifacts
+    const badOwnPath = path.join(t.taskDir, 'bad-ownership.json');
+    fs.writeFileSync(badOwnPath, JSON.stringify({ 'agent-01': { editable_files: ['src/*.js'] } }), 'utf8');
+    const badReinit = runRunner([
+      'init', '--overwrite', '--cwd', t.repoDir, '--task', 'S55-OVERWRITE-CLEAN',
+      '--ownership', badOwnPath, '--interfaces', ifPath, '--frozen-files', 'src/contract.js',
+    ], t.env);
+    assert.notEqual(badReinit.exitCode, 0, 'Invalid ownership.json must fail init --overwrite');
+    assert.equal(fs.existsSync(path.join(staleIterDir, 'batch-progress.md')), true, 'Failed overwrite must NOT wipe stale batch-progress.md');
+    assert.equal(fs.existsSync(path.join(t.taskDir, 'agent-01', 'model-switch.log')), true, 'Failed overwrite must NOT wipe stale model-switch.log');
+    assert.equal(fs.existsSync(path.join(t.taskDir, 'runner', 'peer-context-agent-01.md')), true, 'Failed overwrite must NOT wipe stale peer-context');
+    fs.unlinkSync(badOwnPath);
+
+    const reinit = runRunner([
+      'init', '--overwrite', '--cwd', t.repoDir, '--task', 'S55-OVERWRITE-CLEAN',
+      '--ownership', ownPath, '--interfaces', ifPath, '--frozen-files', 'src/contract.js',
+    ], t.env);
+    assert.equal(reinit.exitCode, 0, JSON.stringify(reinit.json));
+    assert.equal(fs.existsSync(path.join(staleIterDir, 'batch-progress.md')), false, 'Stale iter-01/batch-progress.md must be removed');
+    assert.equal(fs.existsSync(path.join(t.taskDir, 'agent-01', 'model-switch.log')), false, 'Stale model-switch.log must be removed');
+    assert.equal(fs.existsSync(path.join(t.taskDir, 'runner', 'peer-context-agent-01.md')), false, 'Stale peer-context must be removed');
+    assert.equal(fs.existsSync(path.join(t.taskDir, 'spec.md')), true, 'spec.md must be preserved');
+    assert.equal(fs.existsSync(path.join(t.taskDir, 'interfaces.md')), true, 'interfaces.md must be preserved');
+    assert.equal(fs.existsSync(path.join(t.taskDir, 'ownership.json')), true, 'ownership.json must be preserved');
+    assert.equal(fs.existsSync(path.join(t.taskDir, 'agent-01', 'handoff.md')), true, 'handoff.md must be preserved');
+    t.cleanup();
+    console.log('PASS S55 (T4): init --overwrite cleans stale runtime artifacts and preserves plan files');
+  }
+
+  // S56 (v3.6.0 T5): Shared FreeUsageLimitError with retryAfterMs > 60s fails fast in swarm (0 retries, 0 switches, all free models cooled)
+  {
+    const t = setupSwarm(tmpRoot, mockBin, 'S56-FREE-QUOTA-SWARM');
+    const quotaPayload = '{"type":"error","error":{"type":"provider.free-limit","message":"Free usage limit reached.","status":429,"response":{"body":"{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"FreeUsageLimitError\\"}}"},"retryAfterMs":4102000}}\n';
+    t.setScenario({
+      'agent-01': [
+        { exitCode: 1, stderr: '', stdout: quotaPayload },
+        { exitCode: 0, editFile: 'src/a1.js', editContent: 'export const a1 = () => 999;\n' },
+      ],
+      'agent-02': [
+        { exitCode: 0, editFile: 'src/a2.js', editContent: 'export const a2 = () => 2;\n' },
+      ],
+    });
+    const res = runRunner(['run', '--cwd', t.repoDir, '--task', 'S56-FREE-QUOTA-SWARM', '--retry-delay-ms', '10'], t.env);
+    assert.equal(res.exitCode, 43, JSON.stringify(res.json));
+    assert.equal(res.json.status, 'STOP_ESCALATION');
+    assert.equal(res.json.agents['agent-01'].last_category, 'FREE_QUOTA_EXHAUSTED');
+    assert.equal(res.json.agents['agent-01'].retry_count, 0, 'Must perform 0 retries');
+    assert.equal(res.json.agents['agent-01'].failover_count, 0, 'Must perform 0 model switches');
+    const reg = readModelRegistry(t.taskDir);
+    assert.ok(reg.cooldowns[A1_PRIMARY]?.cooldown_until, 'Primary free model must be marked with cooldown_until');
+    const hy4 = reg.queue.find((q) => q.id === 'opencode/hy4-flash-free');
+    assert.equal(hy4.status, 'COOLDOWN_TEMP');
+    assert.ok(hy4.cooldown_until, 'Shared free queue models must carry cooldown_until');
+    t.cleanup();
+    console.log('PASS S56 (T5): Shared FreeUsageLimitError > 60s fails fast (0 retries, 0 switches, cooldown_until set)');
+  }
+
+  console.log('\nPASS: All 56 Restricted Parallel Swarm v3.6.0 scenarios succeeded.');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

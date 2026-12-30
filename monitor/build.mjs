@@ -18,7 +18,7 @@ const outFile = path.join(distDir, 'monitor.html');
 const result = await esbuild.build({
   entryPoints: [path.join(srcDir, 'app.ts')],
   bundle: true,
-  format: 'esm',
+  format: 'iife',
   platform: 'browser',
   target: ['es2022'],
   minify: true,

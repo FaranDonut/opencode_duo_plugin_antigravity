@@ -36,9 +36,13 @@ const CLOSED_STATUSES = new Set([
   'CLOSED',
   'RESOLVED',
   'FIXED',
+  'VERIFIED',
   'VERIFIED_FIXED',
   'WONTFIX',
+  'WONT_FIX',
   'DISMISSED',
+  'FALSE_POSITIVE',
+  'DUPLICATE',
 ]);
 
 function createAuditError(message) {
@@ -261,13 +265,45 @@ function mergeFindingEntries(map, incoming, warnings) {
   });
 }
 
+const INLINE_SEV_TOKEN_RE = /^(?:BLOCKER|CRITICAL|KRITIS|HIGH|MAJOR|MAYOR|MEDIUM|MODERATE|MINOR|LOW|INFO|P[0-3])$/i;
+const INLINE_STATUS_TOKEN_RE = /^(?:OPEN|REOPENED|UNRESOLVED|IN_PROGRESS|BLOCKING|CLOSED|RESOLVED|FIXED|VERIFIED|VERIFIED_FIXED|WONTFIX|WONT_FIX|DISMISSED|FALSE_POSITIVE|DUPLICATE)$/i;
+const INLINE_LABEL_TOKEN_RE = /^(?:SEVERITY|KEPARAHAN|STATUS)$/i;
+
 function extractInlineHeaderMeta(headingTail) {
-  const sevMatch = headingTail.match(/\b(BLOCKER|CRITICAL|KRITIS|HIGH|MAJOR|MAYOR|MEDIUM|MODERATE|MINOR|LOW|INFO|P[0-3])\b/i);
-  const statusMatch = headingTail.match(/\b(OPEN|REOPENED|UNRESOLVED|IN_PROGRESS|BLOCKING|CLOSED|RESOLVED|FIXED|VERIFIED_FIXED|WONTFIX|DISMISSED)\b/i);
-  return {
-    severity: sevMatch ? sevMatch[1].toUpperCase() : '',
-    status: statusMatch ? statusMatch[1].toUpperCase() : '',
-  };
+  const tail = String(headingTail || '');
+  let severity = '';
+  let status = '';
+
+  // 1. Explicit key:value or key=value pairs (e.g. "severity: MAJOR", "status=CLOSED")
+  const kvSev = tail.match(/\b(?:severity|keparahan)\s*[:=]\s*(BLOCKER|CRITICAL|KRITIS|HIGH|MAJOR|MAYOR|MEDIUM|MODERATE|MINOR|LOW|INFO|P[0-3])\b/i);
+  if (kvSev) severity = kvSev[1].toUpperCase();
+  const kvStatus = tail.match(/\bstatus\s*[:=]\s*(OPEN|REOPENED|UNRESOLVED|IN_PROGRESS|BLOCKING|CLOSED|RESOLVED|FIXED|VERIFIED|VERIFIED_FIXED|WONTFIX|WONT_FIX|DISMISSED|FALSE_POSITIVE|DUPLICATE)\b/i);
+  if (kvStatus) status = kvStatus[1].toUpperCase();
+
+  // 2. Compact delimited tag groups like [CRITICAL], (CLOSED), [MAJOR | OPEN] — never free-form title prose.
+  for (const m of tail.matchAll(/\[([^\]]{1,48})\]|\(([^)]{1,48})\)/g)) {
+    const inner = (m[1] ?? m[2] ?? '').trim();
+    if (!inner) continue;
+    const tokens = inner.split(/[\s,|/;:=]+/).filter(Boolean);
+    if (tokens.length === 0 || tokens.length > 4) continue;
+    const allMeta = tokens.every((t) => INLINE_SEV_TOKEN_RE.test(t) || INLINE_STATUS_TOKEN_RE.test(t) || INLINE_LABEL_TOKEN_RE.test(t));
+    if (!allMeta) continue;
+    for (const t of tokens) {
+      if (!severity && INLINE_SEV_TOKEN_RE.test(t)) severity = t.toUpperCase();
+      else if (!status && INLINE_STATUS_TOKEN_RE.test(t)) status = t.toUpperCase();
+    }
+  }
+
+  // 3. Bare metadata-only heading tail (e.g. "### F-01 VERIFIED", "### F-01 MAJOR OPEN") — never free-form prose.
+  const bareTokens = stripInlineFormatting(tail).split(/[\s,|/:-]+/).filter(Boolean);
+  if (bareTokens.length > 0 && bareTokens.length <= 4 && bareTokens.every((t) => INLINE_SEV_TOKEN_RE.test(t) || INLINE_STATUS_TOKEN_RE.test(t) || INLINE_LABEL_TOKEN_RE.test(t))) {
+    for (const t of bareTokens) {
+      if (!severity && INLINE_SEV_TOKEN_RE.test(t)) severity = t.toUpperCase();
+      else if (!status && INLINE_STATUS_TOKEN_RE.test(t)) status = t.toUpperCase();
+    }
+  }
+
+  return { severity, status };
 }
 
 export function parseFindingsMarkdownWithMeta(content) {
@@ -706,6 +742,18 @@ export function evaluatePlanQuality(cwd, taskId, opts = {}) {
                 errors.push(`${handoffRel} must explicitly list owned file "${ownedFile}"`);
                 checks[handoffRel] = false;
               }
+            }
+            if (/(?:^|[\s`(])\.duo-loop[\\/]/m.test(hText)) {
+              warnings.push(`${handoffRel}: references relative .duo-loop/... paths (not present inside isolated worktrees); prefer absolute paths.`);
+            }
+          }
+          const laneCmds = [
+            ownVal.normalized[agentId].self_test_cmd,
+            ...((ownVal.normalized[agentId].batches || []).map((b) => b.self_test_cmd)),
+          ].filter(Boolean);
+          for (const cmd of laneCmds) {
+            if (/(?:^|[\s"'&|;])(?:\.\\|\.\/)?\.venv[\\/]/i.test(cmd) && !fs.existsSync(path.join(cwd, '.venv'))) {
+              warnings.push(`${agentId}: self_test_cmd references relative .venv but no .venv directory exists at repo root.`);
             }
           }
         }

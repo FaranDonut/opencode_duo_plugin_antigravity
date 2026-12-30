@@ -303,7 +303,7 @@ export function buildCmdShimLine(binPath, args = []) {
   if (!bin || /[\0\r\n"]/.test(bin)) {
     throw new Error('Unsafe executable path for Windows cmd shim');
   }
-  const escapedBin = bin.replace(/([()!^"<>&| ])/g, '^$1').replace(/%/g, '^%');
+  const escapedBin = `"${bin.replace(/%/g, '"^%"')}"`;
   const escapedArgs = args.map(quoteCmdArg);
   return `"${[escapedBin, ...escapedArgs].join(' ')}"`;
 }

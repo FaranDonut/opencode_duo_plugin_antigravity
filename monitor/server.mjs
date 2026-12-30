@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * server.mjs — Strictly read-only MCP App server for the opencode-duo plugin (v3.5.0).
+ * server.mjs — Strictly read-only MCP App server for the opencode-duo plugin (v3.6.0).
  * Exposes an `aux_pane` side-pane UI (`ui://opencode-duo/monitor.html`) and an app-only polling tool.
  * NEVER write to stdout except through StdioServerTransport.
  */
@@ -92,7 +92,9 @@ function rememberWorkspace(dirPath) {
 
 function getHtmlPath() {
   if (process.env.DUO_MONITOR_HTML && process.env.DUO_MONITOR_HTML.trim()) {
-    return process.env.DUO_MONITOR_HTML.trim();
+    const override = process.env.DUO_MONITOR_HTML.trim();
+    process.stderr.write(`[opencode-duo-monitor] using DUO_MONITOR_HTML override: ${override}\n`);
+    return override;
   }
   return DEFAULT_HTML_PATH;
 }
@@ -109,15 +111,16 @@ function formatSummaryLine(snapshot) {
     ? ` [Failover: ${t.failover.state}]`
     : '';
   const actorNote = t.phase.actor ? ` [${t.phase.actor}]` : '';
+  const reworkDenom = t.state.max_rework !== null && t.state.max_rework !== undefined ? `/${t.state.max_rework}` : '';
   return redactSecrets(
-    `OpenCode Duo Monitor: ${t.task_id} | Phase: ${t.phase.label}${actorNote}${lockNote}${foNote} | Iter: ${t.state.iteration} | Rework: ${t.state.rework_count}/${t.state.max_rework} | Open findings: ${openCount} | Branch: ${t.git.current_branch || t.state.branch || 'n/a'}`
+    `OpenCode Duo Monitor: ${t.task_id} | Phase: ${t.phase.label}${actorNote}${lockNote}${foNote} | Iter: ${t.state.iteration} | Rework: ${t.state.rework_count}${reworkDenom} | Open findings: ${openCount} | Branch: ${t.git.current_branch || t.state.branch || 'n/a'}`
   );
 }
 
 const server = new Server(
   {
     name: 'opencode-duo-monitor',
-    version: '3.5.0',
+    version: '3.6.0',
   },
   {
     capabilities: {
@@ -166,6 +169,9 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => {
         _meta: {
           ui: {
             prefersBorder: false,
+            permissions: {
+              clipboardWrite: {},
+            },
           },
         },
       },
@@ -192,6 +198,9 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         _meta: {
           ui: {
             prefersBorder: false,
+            permissions: {
+              clipboardWrite: {},
+            },
           },
         },
       },

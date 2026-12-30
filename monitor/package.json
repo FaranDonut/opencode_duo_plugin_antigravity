@@ -1,6 +1,6 @@
 {
   "name": "opencode-duo-monitor",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "private": true,
   "type": "module",
   "description": "Strictly read-only side-pane MCP App monitor for the opencode-duo Antigravity plugin.",

@@ -58,15 +58,15 @@ import {
 } from './utils.mjs';
 import { checkOllamaStatus, enrichTaskContext, unloadOllamaModel } from '../../../context-enricher/server.mjs';
 
-const VERSION = '3.5.0';
+const VERSION = '3.6.0';
 const DEFAULT_MAX_REWORK = 3;
 const DEFAULT_MAX_REPLAN = 3;
 const DEFAULT_MAX_SWARM_RUNS = 7;
 const DEFAULT_MAX_REPAIR_PER_BATCH = 3;
 const DEFAULT_MAX_MODEL_SWITCH_PER_BATCH = 3;
 const DEFAULT_MAX_AUDIT_ROUNDS = 2;
-const DEFAULT_TIMEOUT_SEC = 300;
-const DEFAULT_STALL_TIMEOUT_SEC = 90;
+const DEFAULT_TIMEOUT_SEC = 360;
+const DEFAULT_STALL_TIMEOUT_SEC = 150;
 const DEFAULT_PRIMARY_COOLDOWN_SEC = 600;
 const DEFAULT_RETRY_DELAY_MS = 3000;
 const MAX_CAPTURE_BYTES = 20 * 1024 * 1024;
@@ -129,6 +129,11 @@ function parseArgs(argv) {
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
     if (token.startsWith('--')) {
+      const eqIdx = token.indexOf('=');
+      if (eqIdx > 2) {
+        opts[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+        continue;
+      }
       const key = token.slice(2);
       const next = rest[i + 1];
       if (!next || next.startsWith('--')) {
@@ -445,6 +450,43 @@ function resolveAgyFastCli() {
   return null;
 }
 
+function resolvePakaiInfo(cwd) {
+  const homeDir = process.env.USERPROFILE || process.env.HOME || '';
+  const skillCandidate = homeDir
+    ? path.join(homeDir, '.gemini', 'config', 'skills', 'pakai', 'SKILL.md')
+    : null;
+  const skillPath = skillCandidate && fs.existsSync(skillCandidate) ? skillCandidate : null;
+
+  let indexPath = null;
+  let indexSource = null;
+  const envIndex = process.env.PAKAI_INDEX ? path.resolve(process.env.PAKAI_INDEX) : null;
+  const workspaceIndex = cwd ? path.join(cwd, '.agents', 'library', 'INDEX.md') : null;
+  const centralIndex = homeDir
+    ? path.join(homeDir, '.gemini', 'antigravity', 'scratch', 'antigravity-unified-extensions', '.agents', 'library', 'INDEX.md')
+    : null;
+
+  if (envIndex && fs.existsSync(envIndex)) {
+    indexPath = envIndex;
+    indexSource = 'env';
+  } else if (workspaceIndex && fs.existsSync(workspaceIndex)) {
+    indexPath = workspaceIndex;
+    indexSource = 'workspace';
+  } else if (centralIndex && fs.existsSync(centralIndex)) {
+    indexPath = centralIndex;
+    indexSource = 'central';
+  }
+
+  return {
+    available: Boolean(skillPath && indexPath),
+    skill_path: skillPath || null,
+    index_path: indexPath || null,
+    index_source: indexSource,
+    pack: 'sistem',
+    decoupled: true,
+    lazy_load: true,
+  };
+}
+
 async function cmdDoctor(opts = {}) {
   const opencodePath = resolveOpenCodeBinary();
   const gitPath = resolveBinary('git');
@@ -545,6 +587,7 @@ async function cmdDoctor(opts = {}) {
   const primariesReady = Boolean(modelsOk && queueResolved.distinct_primaries);
   const dualLaneReady = primariesReady;
   const agyFastPath = resolveAgyFastCli();
+  const pakai = resolvePakaiInfo(cwd);
   const skipOllama = Boolean(opts['skip-ollama']);
   const ollama = skipOllama
     ? { ok: true, skipped: true, reachable: null, model: opts['ollama-model'] || process.env.OLLAMA_MODEL || 'qwen3:4b-instruct', model_available: null }
@@ -584,6 +627,7 @@ async function cmdDoctor(opts = {}) {
       cli_path: agyFastPath || null,
       decoupled: true,
     },
+    pakai,
     ocr,
     ollama,
     mcp: {
@@ -625,6 +669,51 @@ async function cmdDoctor(opts = {}) {
                   : (ollama.error || 'Install/start Ollama and pull `qwen3:4b-instruct`, then re-run doctor.'),
   };
   throw new CliExit(ready ? 0 : 127, payload);
+}
+
+function cleanTaskRuntimeArtifacts(taskDir) {
+  if (!taskDir || !fs.existsSync(taskDir)) return;
+  const rmSafe = (target) => {
+    try {
+      fs.rmSync(target, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup during overwrite
+    }
+  };
+  for (const agentId of ['agent-01', 'agent-02']) {
+    const agentDir = path.join(taskDir, agentId);
+    if (!fs.existsSync(agentDir)) continue;
+    rmSafe(path.join(agentDir, 'model-switch.log'));
+    rmSafe(path.join(agentDir, 'state.json'));
+    try {
+      for (const entry of fs.readdirSync(agentDir, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^iter-\d+$/i.test(entry.name)) {
+          rmSafe(path.join(agentDir, entry.name));
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  const runnerDir = path.join(taskDir, 'runner');
+  if (fs.existsSync(runnerDir)) {
+    try {
+      for (const entry of fs.readdirSync(runnerDir, { withFileTypes: true })) {
+        if (/^peer-context-.*\.md$/i.test(entry.name) || entry.name === 'model-registry.json' || entry.name === 'model-registry.lock' || entry.name === 'integration.lock') {
+          rmSafe(path.join(runnerDir, entry.name));
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  rmSafe(path.join(taskDir, 'integration'));
+  rmSafe(path.join(taskDir, 'baseline-check.log'));
+  rmSafe(path.join(taskDir, 'model-switch.log'));
+  rmSafe(path.join(taskDir, 'state.json'));
+  try {
+    for (const entry of fs.readdirSync(taskDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^iter-\d+$/i.test(entry.name)) {
+        rmSafe(path.join(taskDir, entry.name));
+      }
+    }
+  } catch { /* ignore */ }
 }
 
 async function cmdInit(opts) {
@@ -672,9 +761,6 @@ async function cmdInit(opts) {
   }
   const branch = runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
   const tagName = opts.tag ? String(opts.tag) : null;
-  if (tagName && head.ok) {
-    runGit(cwd, ['tag', '-f', tagName]);
-  }
 
   const rawFrozenFiles = typeof opts['frozen-files'] === 'string' && opts['frozen-files'].trim()
     ? Array.from(new Set(opts['frozen-files'].split(',').map((s) => s.replace(/\\/g, '/').replace(/\/+/g, '/').trim()).filter(Boolean)))
@@ -758,6 +844,31 @@ async function cmdInit(opts) {
     }
     const liveModels = modelsRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const isSingle = val.mode === 'single';
+    const preResolved = resolveAvailableModels(liveModels, isSingle
+      ? { 'agent-01': validatedOwnership['agent-01'].primary_model }
+      : {
+          'agent-01': validatedOwnership['agent-01'].primary_model,
+          'agent-02': validatedOwnership['agent-02'].primary_model,
+        });
+    const preReady = isSingle
+      ? Boolean(preResolved.primaries['agent-01']?.available && preResolved.primaries['agent-01']?.resolved_id)
+      : Boolean(preResolved.distinct_primaries);
+    if (!preReady) {
+      fail('Insufficient usable primary models for swarm. Refusing to wipe existing task artifacts.', 1, {
+        status: 'PRIMARY_MODELS_NOT_READY',
+        resolved: preResolved,
+      });
+    }
+    if (opts.overwrite && fs.existsSync(taskDir)) {
+      const wtClean = cleanupTaskWorktrees(cwd, taskDir, taskId, { deleteBranches: true });
+      if (!wtClean.ok) {
+        fail(`init --overwrite failed to clean existing worktrees: ${wtClean.errors.join('; ')}`, 1, {
+          status: 'WORKTREE_CLEANUP_FAILED',
+          errors: wtClean.errors,
+        });
+      }
+      cleanTaskRuntimeArtifacts(taskDir);
+    }
     fs.mkdirSync(taskDir, { recursive: true });
     fs.mkdirSync(path.join(taskDir, 'runner'), { recursive: true });
     fs.mkdirSync(path.join(taskDir, 'integration'), { recursive: true });
@@ -800,6 +911,15 @@ async function cmdInit(opts) {
       aState.used_fallback = modelRegistry.agents[agentId].used_fallback;
       writeJsonAtomic(path.join(taskDir, agentId, 'state.json'), aState);
     }
+  } else if (opts.overwrite && fs.existsSync(taskDir)) {
+    const wtClean = cleanupTaskWorktrees(cwd, taskDir, taskId, { deleteBranches: true });
+    if (!wtClean.ok) {
+      fail(`init --overwrite failed to clean existing worktrees: ${wtClean.errors.join('; ')}`, 1, {
+        status: 'WORKTREE_CLEANUP_FAILED',
+        errors: wtClean.errors,
+      });
+    }
+    cleanTaskRuntimeArtifacts(taskDir);
   }
 
   const state = {
@@ -854,6 +974,9 @@ async function cmdInit(opts) {
     updated_at: new Date().toISOString(),
   };
 
+  if (tagName && head.ok) {
+    runGit(cwd, ['tag', '-f', tagName]);
+  }
   writeJsonAtomic(stateFile, state);
   fs.mkdirSync(path.join(taskDir, 'iter-01'), { recursive: true });
 
@@ -1088,7 +1211,7 @@ async function cmdRun(opts) {
       }
 
       const allowCrashResume = Boolean(opts.resume && isNonExhaustedCrashStatus(state.status) && resumeRuns < maxSwarmRuns);
-      if (!opts['force-override'] && ((!opts.resume && swarmRuns >= maxSwarmRuns) || (opts.resume && swarmRuns >= maxSwarmRuns && !allowCrashResume))) {
+      if (!opts['force-override'] && ((!opts.resume && swarmRuns >= maxSwarmRuns) || (opts.resume && (resumeRuns >= maxSwarmRuns || (swarmRuns >= maxSwarmRuns && !allowCrashResume))))) {
         persistIfMutated();
         fail(
           `Max swarm_runs limit (${maxSwarmRuns}) reached for ${taskId}. STOP and escalate directly to user.`,
@@ -1322,7 +1445,9 @@ async function cmdRun(opts) {
     const shortModelName = (id) => {
       if (!id) return 'none';
       if (/deepseek/i.test(id)) return 'DeepSeek';
+      if (/muse/i.test(id)) return 'Muse Ember';
       if (/mimo/i.test(id)) return 'MiMo';
+      if (/big-pickle/i.test(id)) return 'Big Pickle';
       return id;
     };
 
@@ -1445,11 +1570,12 @@ async function cmdRun(opts) {
       });
     }
 
-    // 3. Global auth failure or non-operational failures never retry or failover
-    if (attempt.classification.globalAuthFailure) {
+    // 3. Global auth failure, shared free-quota exhaustion, or non-operational failures never retry or failover
+    if (attempt.classification.globalAuthFailure || attempt.classification.freeQuotaExhausted) {
+      const evName = attempt.classification.freeQuotaExhausted ? 'FREE_QUOTA_EXHAUSTED' : 'GLOBAL_AUTH_FAILURE';
       appendModelSwitchLog(taskDir, {
         state: FAILOVER_STATES.STOP_ESCALATION,
-        event: 'GLOBAL_AUTH_FAILURE',
+        event: evName,
         from: primaryModel,
         to: 'human',
         category: attempt.classification.category,
@@ -1576,10 +1702,11 @@ async function cmdRun(opts) {
       }
 
       cls = attempt.classification;
-      if (cls.globalAuthFailure) {
+      if (cls.globalAuthFailure || cls.freeQuotaExhausted) {
+        const evName = cls.freeQuotaExhausted ? 'FREE_QUOTA_EXHAUSTED' : 'GLOBAL_AUTH_FAILURE';
         appendModelSwitchLog(taskDir, {
           state: FAILOVER_STATES.STOP_ESCALATION,
-          event: 'GLOBAL_AUTH_FAILURE',
+          event: evName,
           from: primaryModel,
           to: 'human',
           category: cls.category,
@@ -2671,16 +2798,17 @@ function cmdHelp() {
     'Environment:',
     '  OPENCODE_BIN            Optional explicit path to the OpenCode CLI binary (overrides auto-detection).',
     '  OCR_BIN                 Optional explicit path to the `ocr` CLI binary for Phase 3A delegate-only checks.',
+    '  PAKAI_INDEX             Optional explicit path to `/pakai` library INDEX.md (Sistem pack, decoupled, lazy-loaded).',
     '  DUO_SKIP_OLLAMA_UNLOAD  Set to 1 to skip unloading local Ollama before Phase 2 swarm spawn.',
     '',
     'Commands:',
     '  doctor            [--cwd <dir>] [--ollama-host <url>] [--ollama-model <name>] [--skip-ollama]',
     '  enrich            --cwd <dir> [--task <id>] --entry-files "a,b" [--doc-files "c,d"] [--objective "..."] [--ollama-host <url>] [--ollama-model <name>]',
     '  approve-plan      --cwd <dir> --task <id> [--approved-by USER] [--budget-note "..."] [--max-cost-usd <N>]',
-    '  init              --cwd <dir> --task <id> [--ownership <ownership.json (optional \"mode\":\"single\", \"execution_profile\":\"core-first\" + \"phase1b_core_files\")>] [--interfaces <interfaces.md>] [--baseline-cmd "<cmd>"] [--model <id>] [--fallback-model <id>|none] [--no-fallback] [--max-rework 3] [--max-replan 3] [--max-swarm-runs 7] [--max-repair-per-batch 3] [--max-model-switch-per-batch 3] [--max-cost-usd <N>] [--require-plan-approval] [--max-files-per-lane 8] [--max-loc-per-lane 2500] [--allow-imbalanced] [--strict-plan] [--tag <git-tag>] [--frozen-files "a,b" (exact file paths only)] [--allow-no-commit] [--overwrite]',
+    '  init              --cwd <dir> --task <id> [--ownership <ownership.json (default \"mode\":\"dual\", \"execution_profile\":\"core-first\" + \"phase1b_core_files\"; opt-out \"full-swarm\" | \"mode\":\"single\")>] [--interfaces <interfaces.md>] [--baseline-cmd "<cmd>"] [--model <id>] [--fallback-model <id>|none] [--no-fallback] [--max-rework 3] [--max-replan 3] [--max-swarm-runs 7] [--max-repair-per-batch 3] [--max-model-switch-per-batch 3] [--max-cost-usd <N>] [--require-plan-approval] [--max-files-per-lane 8] [--max-loc-per-lane 2500] [--allow-imbalanced] [--strict-plan] [--tag <git-tag>] [--frozen-files "a,b" (exact file paths only)] [--allow-no-commit] [--overwrite]',
     '  plan-check        --cwd <dir> --task <id> [--allow-imbalanced]',
-    '  run               --cwd <dir> --task <id> [--agents all|agent-01|agent-02] [--batch-mode auto|halves|off] [--batches-per-lane <N>] [--max-files-per-batch <N>] [--max-repair-per-batch 3] [--max-model-switch-per-batch 3] [--require-plan-check] [--require-plan-approval] [--no-syntax-check] [--no-cross-lane-check] [--resume] [--integration-cmd "<cmd>"] [--lane-cmd-a1 "<cmd>"] [--lane-cmd-a2 "<cmd>"] [--stall-timeout-sec 90] [--spent-usd <N>] [--no-link-deps] [--allow-no-change] [--skip-ollama] [--ollama-host <url>] [--ollama-model <name>] [--prompt-file <path>] [--mode new|continue] [--model <id>] [--fallback-model <id>|none] [--no-fallback] [--timeout-sec <sec|adaptive 180/240/300 in swarm>] [--retry-delay-ms 3000] [--force-override]',
-    '  verify            --cwd <dir> --task <id> --cmd "<command>" [--timeout-sec 300]',
+    '  run               --cwd <dir> --task <id> [--agents all|agent-01|agent-02] [--batch-mode auto|halves|off] [--batches-per-lane <N>] [--max-files-per-batch <N>] [--max-repair-per-batch 3] [--max-model-switch-per-batch 3] [--require-plan-check] [--require-plan-approval] [--no-syntax-check] [--no-cross-lane-check] [--resume] [--integration-cmd "<cmd>"] [--lane-cmd-a1 "<cmd>"] [--lane-cmd-a2 "<cmd>"] [--stall-timeout-sec 150] [--spent-usd <N>] [--no-link-deps] [--allow-no-change] [--skip-ollama] [--ollama-host <url>] [--ollama-model <name>] [--prompt-file <path>] [--mode new|continue] [--model <id>] [--fallback-model <id>|none] [--no-fallback] [--timeout-sec <sec|adaptive 300/360 in swarm>] [--retry-delay-ms 3000] [--force-override]',
+    '  verify            --cwd <dir> --task <id> --cmd "<command>" [--timeout-sec 360]',
     '  audit-check       --cwd <dir> --task <id>',
     '  eval-update       --cwd <dir> --task <id> --decision PASS|REWORK|REPLAN|L2|REJECT [--agents all|agent-01|agent-02] [--keep-active-model] [--primary-cooldown-sec 600] [--open-findings F-01,F-02] [--findings-file <path>] [--allow-unverified-findings] [--allow-imbalanced] [--note "..."] [--update-baseline] [--tag <git-tag>] [--force-pass] [--force-override]',
     '  cleanup-worktrees --cwd <dir> --task <id> [--delete-branches]',

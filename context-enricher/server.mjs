@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * context-enricher/server.mjs — Zero-dependency stdio MCP server for OpenCode Duo v3.5.0.
+ * context-enricher/server.mjs — Zero-dependency stdio MCP server for OpenCode Duo v3.6.0.
  * Calls local Ollama (`qwen3:4b-instruct`, Q4_K_M by default) with `think: false`, `stream: true`,
- * num_ctx=6144, num_gpu=auto (env OLLAMA_NUM_GPU supported), 4-field JSON schema output,
+ * num_ctx=6144, num_predict=1024, num_gpu=34 (env OLLAMA_NUM_GPU override supported, incl. "auto"), 4-field JSON schema output,
  * notifications, `keep_alive: "10m"`, first-token timeout (300s), idle chunk gap timeout (90s),
  * and pre-Phase-2 unload helper.
  *
@@ -19,10 +19,10 @@ import { assertSafeChildPath } from '../skills/opencode-duo/scripts/ownership_gu
 export const DEFAULT_OLLAMA_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_OLLAMA_MODEL = 'qwen3:4b-instruct';
 export const DEFAULT_NUM_CTX = 6144;
-export const DEFAULT_NUM_PREDICT = 2048;
+export const DEFAULT_NUM_PREDICT = 1024;
 export const DEFAULT_TEMPERATURE = 0.0;
 export const DEFAULT_REPEAT_PENALTY = 1.1;
-export const DEFAULT_NUM_GPU = 'auto';
+export const DEFAULT_NUM_GPU = 34;
 export const DEFAULT_KEEP_ALIVE = '10m';
 export const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 300000;
 export const DEFAULT_IDLE_TIMEOUT_MS = 90000;
@@ -32,9 +32,9 @@ const MAX_BYTES_PER_FILE = 48 * 1024;
 const MAX_RAW_READ_BYTES = 512 * 1024;
 const MAX_TOTAL_BYTES = 240 * 1024;
 const DEFAULT_PROBE_TIMEOUT_MS = 3000;
-const PROMPT_OVERHEAD_TOKENS = 512;
-const MAX_PROMPT_TOKENS = DEFAULT_NUM_CTX - DEFAULT_NUM_PREDICT - PROMPT_OVERHEAD_TOKENS; // 3584
-const MAX_CHUNK_CONTENT_TOKENS = MAX_PROMPT_TOKENS - 600; // Leave headroom for objective, exports, and template.
+export const PROMPT_OVERHEAD_TOKENS = 512;
+export const MAX_PROMPT_TOKENS = DEFAULT_NUM_CTX - DEFAULT_NUM_PREDICT - PROMPT_OVERHEAD_TOKENS; // 4608
+export const MAX_CHUNK_CONTENT_TOKENS = MAX_PROMPT_TOKENS - 600; // 4008 — leave headroom for objective, exports, and template.
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 export const BRIEFING_JSON_SCHEMA = Object.freeze({
@@ -86,7 +86,7 @@ function resolveNumGpu(explicitNumGpu = null) {
   if (envVal !== undefined && envVal !== '') {
     return parseSingleNumGpu(envVal, 'OLLAMA_NUM_GPU');
   }
-  return null; // Omit num_gpu so Ollama chooses GPU/CPU offload automatically ('auto').
+  return parseSingleNumGpu(DEFAULT_NUM_GPU, 'DEFAULT_NUM_GPU');
 }
 
 function normalizeOllamaHost(rawHost) {
@@ -629,7 +629,7 @@ function buildChunkPrompt(objective, chunkItems, chunkIndex, totalChunks, skippe
     : '';
   const objText = objective ? `\nTask Objective:\n${redactSecrets(String(objective)).slice(0, 1200)}` : '';
   const prompt = [
-    `Chunk ${chunkIndex + 1}/${totalChunks} for OpenCode Duo v3.5.0 CONTEXT_BRIEFING.`,
+    `Chunk ${chunkIndex + 1}/${totalChunks} for OpenCode Duo v3.6.0 CONTEXT_BRIEFING.`,
     'Return compact factual JSON with ONLY summary, interfaces_and_dependencies, constraints_risks_unknowns, and suggested_split_hints.',
     'Rules: summary = 2-3 sentences max; each array <= 8 concise items. Do NOT invent facts.',
     objText,
@@ -642,7 +642,7 @@ function buildChunkPrompt(objective, chunkItems, chunkIndex, totalChunks, skippe
   if (estimateTokens(prompt) <= MAX_PROMPT_TOKENS) return prompt;
   // Shed optional skip/export notes before failing context budget.
   const trimmed = [
-    `Chunk ${chunkIndex + 1}/${totalChunks} for OpenCode Duo v3.5.0 CONTEXT_BRIEFING.`,
+    `Chunk ${chunkIndex + 1}/${totalChunks} for OpenCode Duo v3.6.0 CONTEXT_BRIEFING.`,
     'Return compact factual JSON with ONLY summary, interfaces_and_dependencies, constraints_risks_unknowns, and suggested_split_hints.',
     'Rules: summary = 2-3 sentences max; each array <= 8 concise items. Do NOT invent facts.',
     objText ? objText.slice(0, 600) : '',
@@ -1121,7 +1121,7 @@ function startMcpServer() {
   const TOOL_DEF = {
     name: 'enrich_task_context',
     title: 'Enrich Task Context (qwen3:4b-instruct)',
-    description: 'Read entry_files and doc_files in chunks inside cwd and stream local Ollama (qwen3:4b-instruct Q4_K_M, think=false, num_ctx=6144, num_gpu=auto, 4-field JSON schema, keep_alive=10m) to return a read-only CONTEXT_BRIEFING for Phase 1A enrichment only (never replaces direct reading of relevant source files). Emits MCP progress notifications per chunk. Retries failed chunks once, then returns exit_code 128 prompting user retry/cancel.',
+    description: 'Read entry_files and doc_files in chunks inside cwd and stream local Ollama (qwen3:4b-instruct Q4_K_M, think=false, num_ctx=6144, num_predict=1024, num_gpu=34, 4-field JSON schema, keep_alive=10m) to return a read-only CONTEXT_BRIEFING for Phase 1A enrichment only (never replaces direct reading of relevant source files). Emits MCP progress notifications per chunk. Retries failed chunks once, then returns exit_code 128 prompting user retry/cancel.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1185,7 +1185,7 @@ function startMcpServer() {
           result: {
             protocolVersion: params?.protocolVersion || '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: 'opencode-duo-context-enricher', version: '3.5.0' },
+            serverInfo: { name: 'opencode-duo-context-enricher', version: '3.6.0' },
           },
         });
         return;

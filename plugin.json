@@ -1,8 +1,8 @@
 {
   "name": "opencode-duo",
   "displayName": "OpenCode Duo Loop",
-  "version": "3.5.0",
-  "description": "Opt-in 2-in-1 /agy-fast and /opencode-duo v3.5.0 Restricted Parallel Swarm plugin. Combines Antigravity orchestration (Neon High 1A/3B, Helium High 1B/2, Helium XHigh 3A audit), local Ollama qwen3:4b-instruct context enricher, dual isolated OpenCode lanes (DeepSeek + MiMo), immutable file ownership, Shift-Left gates, sub-batch checkpoints, 9-model failover, deterministic integration, and a read-only MCP Monitor.",
+  "version": "3.6.0",
+  "description": "Opt-in 3-in-1 /agy-fast, /pakai (Sistem pack), and /opencode-duo v3.6.0 Restricted Parallel Swarm plugin (decoupled, lazy-loaded). Defaults to core-first Phase 1B (~50% target, max 60% frozen) with dual isolated OpenCode lanes (DeepSeek + Muse Ember 1.1, ~25% each), smart timeout preservation, phase-ordered batching, active-tool soft grace (+60s), fail-fast free-quota detection, live 15s heartbeat, clean-slate overwrite, 9-model failover (Big Pickle -> MiMo first), deterministic integration, and a read-only MCP Monitor.",
   "suggestedPrompts": [
     "Activate opencode-duo for a new feature in this workspace",
     "Run opencode-duo doctor to check OpenCode CLI readiness",

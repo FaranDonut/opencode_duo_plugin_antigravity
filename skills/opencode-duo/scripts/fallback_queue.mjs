@@ -9,7 +9,7 @@ import { acquireAtomicLock, readJsonSafe, sleep, writeJsonAtomic } from './utils
 
 export const DEFAULT_AGENT_PRIMARIES = Object.freeze({
   'agent-01': 'opencode/deepseek-v4.1-flash-free',
-  'agent-02': 'opencode/mimo-v2.6-flash-free',
+  'agent-02': 'opencode/muse-ember-1.1-free',
 });
 
 export const DEFAULT_PRIMARY_COOLDOWN_MS = 10 * 60 * 1000;
@@ -33,16 +33,18 @@ function parseElapsedMs(isoTs) {
 }
 
 export const SHARED_FALLBACK_QUEUE = Object.freeze([
-  Object.freeze({ label: 'Hy4 Flash', id: 'opencode/hy4-flash-free', aliases: ['hy4-flash', 'hy4-flash-free'] }),
   Object.freeze({ label: 'Big Pickle', id: 'opencode/big-pickle', aliases: ['big-pickle'] }),
+  Object.freeze({ label: 'MiMo V2.6 Flash', id: 'opencode/mimo-v2.6-flash-free', aliases: ['mimo-v2.6-flash', 'mimo-v2.6-flash-free'] }),
+  Object.freeze({ label: 'Hy4 Flash', id: 'opencode/hy4-flash-free', aliases: ['hy4-flash', 'hy4-flash-free'] }),
+  Object.freeze({ label: 'Iceman', id: 'opencode/iceman-free', aliases: ['iceman', 'iceman-free'] }),
   Object.freeze({ label: 'Flint 1.1', id: 'opencode/flint-v1.1-free', aliases: ['flint-1.1', 'flint-v1.1-free'] }),
   Object.freeze({ label: 'Nemotron 3.5 Super VL', id: 'opencode/nemotron-3.5-super-vl-free', aliases: ['nemotron-3.5-super-vl', 'nemotron-3.5-super-vl-free'] }),
-  Object.freeze({ label: 'Muse Ember 1.1', id: 'opencode/muse-ember-1.1-free', aliases: ['muse-ember-1.1', 'muse-ember-1.1-free'] }),
   Object.freeze({ label: 'Nemotron 3.5 Lightning', id: 'opencode/nemotron-3.5-lightning-free', aliases: ['nemotron-3.5-lightning', 'nemotron-3.5-lightning-free'] }),
-  Object.freeze({ label: 'SubQ Savant 1.4', id: 'opencode/subq-savant-1.4-free', aliases: ['subq-savant-1.4', 'subq-savant-1.4-free'] }),
-  Object.freeze({ label: 'Iceman', id: 'opencode/iceman-free', aliases: ['iceman', 'iceman-free'] }),
-  Object.freeze({ label: 'Tidepool Alpha', id: 'opencode/tidepool-alpha', aliases: ['tidepool-alpha', 'tidepool-alpha-free', 'opencode/tidepool-alpha-free'] }),
+  Object.freeze({ label: 'SubQ Savant 1.4', id: 'opencode/subq-savant-1.4-free', aliases: ['subq-savant-1.4', 'subq-savant-1.4-free'], legacy: true }),
+  Object.freeze({ label: 'Tidepool Alpha', id: 'opencode/tidepool-alpha', aliases: ['tidepool-alpha', 'tidepool-alpha-free', 'opencode/tidepool-alpha-free'], legacy: true }),
 ]);
+
+const FREE_SHARED_MODEL_RE = /(?:^|\/)(?:.*-free|big-pickle)$/i;
 
 function registryPathOf(taskDir) {
   return path.join(taskDir, 'runner', 'model-registry.json');
@@ -123,7 +125,8 @@ export function resolveAvailableModels(availableModelsList = [], primaries = DEF
       id: entry.id,
       resolved_id: resolved,
       available: Boolean(resolved),
-      policy_note: resolved ? 'verified_in_cli' : 'unavailable_in_cli',
+      ...(entry.legacy ? { legacy: true } : {}),
+      policy_note: resolved ? 'verified_in_cli' : (entry.legacy ? 'legacy_unavailable_in_cli' : 'unavailable_in_cli'),
     };
   });
 
@@ -253,7 +256,7 @@ export async function reserveNextFallbackModel(taskDir, agentId, { failedModel, 
     ].filter(Boolean));
     const heldByOther = new Set();
     for (const [otherId, info] of Object.entries(registry.agents || {})) {
-      if (otherId !== agentId && info?.active_model) {
+      if (otherId !== agentId && info?.status === 'ACTIVE' && info?.active_model) {
         heldByOther.add(info.active_model);
       }
     }
@@ -362,6 +365,70 @@ export async function reserveNextFallbackModel(taskDir, agentId, { failedModel, 
   });
 }
 
+export async function markSharedFreeModelsCooldown(taskDir, { failedModel = null, rawRetryAfterMs = 0, reason = 'Shared free quota exhausted' } = {}) {
+  return withRegistryLock(taskDir, async () => {
+    const regPath = registryPathOf(taskDir);
+    const registry = readJsonSafe(regPath);
+    if (!registry) return null;
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const retryMs = Number.isFinite(Number(rawRetryAfterMs)) && Number(rawRetryAfterMs) > 0
+      ? Math.round(Number(rawRetryAfterMs))
+      : DEFAULT_PRIMARY_COOLDOWN_MS;
+    const cooldownUntil = new Date(nowMs + retryMs).toISOString();
+    registry.cooldowns = registry.cooldowns && typeof registry.cooldowns === 'object' ? registry.cooldowns : {};
+
+    const marked = [];
+    for (const pModel of Object.values(registry.primaries || {})) {
+      if (pModel && FREE_SHARED_MODEL_RE.test(pModel)) {
+        registry.cooldowns[pModel] = {
+          failed_at: now,
+          retry_after_ms: retryMs,
+          cooldown_until: cooldownUntil,
+          category: 'FREE_QUOTA_EXHAUSTED',
+          reason: String(reason).slice(0, 200),
+          hard: false,
+        };
+        marked.push(pModel);
+      }
+    }
+
+    for (const q of registry.queue || []) {
+      const targetId = q.id || q.canonical_id;
+      if (!q.available || !targetId || !FREE_SHARED_MODEL_RE.test(targetId)) continue;
+      if (q.status === 'UNAVAILABLE_HARD') continue;
+      q.status = 'COOLDOWN_TEMP';
+      q.failed_at = now;
+      q.cooldown_until = cooldownUntil;
+      q.owner = null;
+      q.last_reason = `FREE_QUOTA_EXHAUSTED: ${reason}`.slice(0, 240);
+      q.updated_at = now;
+      registry.cooldowns[targetId] = {
+        failed_at: now,
+        retry_after_ms: retryMs,
+        cooldown_until: cooldownUntil,
+        category: 'FREE_QUOTA_EXHAUSTED',
+        reason: String(reason).slice(0, 200),
+        hard: false,
+      };
+      marked.push(targetId);
+    }
+
+    pushRegistryHistory(registry, {
+      event: 'FREE_QUOTA_COOLDOWN_ALL',
+      failed_model: failedModel,
+      retry_after_ms: retryMs,
+      cooldown_until: cooldownUntil,
+      marked_count: marked.length,
+      at: now,
+    });
+    registry.updated_at = now;
+    writeJsonAtomic(regPath, registry);
+    return { ok: true, cooldown_until: cooldownUntil, marked, registry };
+  });
+}
+
 export async function resetModelsForNewIteration(taskDir, agentIds = ['agent-01', 'agent-02'], availableModelsList = null, options = {}) {
   return withRegistryLock(taskDir, async () => {
     const regPath = registryPathOf(taskDir);
@@ -369,38 +436,15 @@ export async function resetModelsForNewIteration(taskDir, agentIds = ['agent-01'
     if (!registry) return null;
 
     const now = new Date().toISOString();
-    const availSet = Array.isArray(availableModelsList) ? new Set(availableModelsList) : null;
+    const availLower = Array.isArray(availableModelsList)
+      ? new Set(availableModelsList.map((m) => String(m || '').trim().toLowerCase()).filter(Boolean))
+      : null;
     const keepActiveModel = Boolean(options.keepActiveModel);
     const forceHardReset = Boolean(options.forceHardReset || options.force);
     const cooldownMs = Number.isFinite(Number(options.cooldownMs)) && Number(options.cooldownMs) >= 0
       ? Number(options.cooldownMs)
       : DEFAULT_PRIMARY_COOLDOWN_MS;
     registry.cooldowns = registry.cooldowns && typeof registry.cooldowns === 'object' ? registry.cooldowns : {};
-    const heldByActive = new Set(
-      Object.values(registry.agents || {})
-        .filter((a) => a && a.status === 'ACTIVE' && a.active_model)
-        .map((a) => a.active_model)
-    );
-    // Recover COOLDOWN_TEMP queue entries once cooldown expires; UNAVAILABLE_HARD stays disabled unless forced.
-    for (const q of registry.queue || []) {
-      if (q.status === 'UNAVAILABLE_HARD') {
-        if (forceHardReset && q.available && !heldByActive.has(q.id)) {
-          q.status = 'AVAILABLE';
-          q.owner = null;
-          q.last_reason = 'Hard-unavailable status cleared by explicit force reset';
-          q.updated_at = now;
-        }
-        continue;
-      }
-      if (q.status !== 'COOLDOWN_TEMP' || !q.available || heldByActive.has(q.id)) continue;
-      const elapsed = parseElapsedMs(q.failed_at);
-      if (cooldownMs === 0 || elapsed >= cooldownMs) {
-        q.status = 'AVAILABLE';
-        q.owner = null;
-        q.last_reason = 'Temporary cooldown expired — returned to queue for new iteration';
-        q.updated_at = now;
-      }
-    }
 
     for (const agentId of agentIds) {
       const agent = registry.agents?.[agentId];
@@ -412,7 +456,9 @@ export async function resetModelsForNewIteration(taskDir, agentIds = ['agent-01'
         cd?.hard || HARD_UNAVAILABLE_CATEGORIES.has(String(cd?.category || '').toUpperCase())
       );
       const cdMsElapsed = parseElapsedMs(cd?.failed_at);
-      const inCooldown = cooldownMs > 0 && Number.isFinite(cdMsElapsed) && cdMsElapsed >= 0 && cdMsElapsed < cooldownMs;
+      const cdUntilMs = cd?.cooldown_until ? Date.parse(cd.cooldown_until) : NaN;
+      const inExplicitUntil = Number.isFinite(cdUntilMs) && cdUntilMs > Date.now();
+      const inCooldown = inExplicitUntil || (cooldownMs > 0 && Number.isFinite(cdMsElapsed) && cdMsElapsed >= 0 && cdMsElapsed < cooldownMs);
 
       if (keepActiveModel && agent.active_model && agent.status === 'ACTIVE') {
         if (agent.active_model === primary && (isHardPrimary || inCooldown) && !forceHardReset) {
@@ -468,6 +514,7 @@ export async function resetModelsForNewIteration(taskDir, agentIds = ['agent-01'
       }
 
       if (inCooldown && !forceHardReset) {
+        const remainingMs = inExplicitUntil ? Math.max(0, cdUntilMs - Date.now()) : Math.max(0, cooldownMs - cdMsElapsed);
         agent.history.push({
           model: agent.active_model,
           role: agent.used_fallback ? 'fallback' : 'primary',
@@ -480,16 +527,16 @@ export async function resetModelsForNewIteration(taskDir, agentIds = ['agent-01'
           primary_model: primary,
           active_model: agent.active_model,
           event: 'PRIMARY_IN_COOLDOWN_KEPT_FALLBACK',
-          cooldown_remaining_sec: Math.max(0, Math.ceil((cooldownMs - cdMsElapsed) / 1000)),
+          cooldown_remaining_sec: Math.max(0, Math.ceil(remainingMs / 1000)),
           at: now,
         });
         continue;
       }
 
-      const primaryAvailable = !availSet || availSet.has(primary);
+      const primaryAvailable = !availLower || availLower.has(String(primary || '').toLowerCase());
       if (!primaryAvailable) continue;
 
-      if (forceHardReset && isHardPrimary && registry.cooldowns[primary]) {
+      if (forceHardReset && registry.cooldowns[primary]) {
         delete registry.cooldowns[primary];
       }
 
@@ -509,6 +556,41 @@ export async function resetModelsForNewIteration(taskDir, agentIds = ['agent-01'
       agent.status = 'ACTIVE';
       agent.history.push({ model: primary, role: 'primary', status: 'ITERATION_RESET', at: now });
       pushRegistryHistory(registry, { agent_id: agentId, model: primary, event: 'ITERATION_RESET_TO_PRIMARY', at: now });
+    }
+
+    // Recompute heldByActive AFTER agent resets so released fallback models can recover from COOLDOWN_TEMP.
+    const heldByActive = new Set(
+      Object.values(registry.agents || {})
+        .filter((a) => a && a.status === 'ACTIVE' && a.active_model)
+        .map((a) => a.active_model)
+    );
+    // Recover COOLDOWN_TEMP queue entries once cooldown expires; UNAVAILABLE_HARD stays disabled unless forced.
+    for (const q of registry.queue || []) {
+      if (q.status === 'UNAVAILABLE_HARD') {
+        if (forceHardReset && q.available && !heldByActive.has(q.id)) {
+          q.status = 'AVAILABLE';
+          q.owner = null;
+          delete q.cooldown_until;
+          if (registry.cooldowns[q.id]) delete registry.cooldowns[q.id];
+          q.last_reason = 'Hard-unavailable status cleared by explicit force reset';
+          q.updated_at = now;
+        }
+        continue;
+      }
+      if (q.status !== 'COOLDOWN_TEMP' || !q.available || heldByActive.has(q.id)) continue;
+      const untilMs = q.cooldown_until ? Date.parse(q.cooldown_until) : NaN;
+      if (!forceHardReset && Number.isFinite(untilMs) && untilMs > Date.now()) continue;
+      const elapsed = parseElapsedMs(q.failed_at);
+      if (forceHardReset || cooldownMs === 0 || elapsed >= cooldownMs) {
+        q.status = 'AVAILABLE';
+        q.owner = null;
+        delete q.cooldown_until;
+        if (forceHardReset && registry.cooldowns[q.id]) delete registry.cooldowns[q.id];
+        q.last_reason = forceHardReset
+          ? 'Temporary cooldown cleared by explicit force reset'
+          : 'Temporary cooldown expired — returned to queue for new iteration';
+        q.updated_at = now;
+      }
     }
 
     registry.updated_at = now;

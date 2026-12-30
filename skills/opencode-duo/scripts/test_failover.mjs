@@ -9,13 +9,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { classifyAttemptFailure, extractRetryAfterMs, extractUsageCostUsd, redactSecrets } from './failover_controller.mjs';
+import { classifyAttemptFailure, extractRawRetryAfterMs, extractRetryAfterMs, extractUsageCostUsd, redactSecrets } from './failover_controller.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const RUNNER = path.join(__dirname, 'opencode_runner.mjs');
 const PRIMARY = 'opencode/deepseek-v4.1-flash-free';
-const FALLBACK = 'opencode/mimo-v2.6-flash-free';
+const FALLBACK = 'opencode/muse-ember-1.1-free';
 const IS_WIN = process.platform === 'win32';
 
 function makeTempDir(prefix) {
@@ -512,7 +512,43 @@ try {
     console.log('PASS T17: status === 0 recovered { error } passes while unrecovered { error } fails');
   }
 
-  console.log('\nPASS: All 17 failover controller tests succeeded.');
+  // Test 18 (v3.6.0 T5): extractRetryAfterMs/extractRawRetryAfterMs parse JSON retryAfterMs & FreeUsageLimitError > 60s fails fast
+  {
+    const payload = '{"type":"error","error":{"type":"provider.free-limit","message":"Free usage limit reached.","status":429,"response":{"body":"{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"FreeUsageLimitError\\"}}"},"retryAfterMs":4102000}}';
+    assert.equal(extractRawRetryAfterMs(payload), 4102000, 'extractRawRetryAfterMs must parse camelCase retryAfterMs without 15s clamp');
+    assert.equal(extractRetryAfterMs(payload), 15000, 'extractRetryAfterMs clamps camelCase retryAfterMs to default 15s cap');
+    assert.equal(extractRetryAfterMs(payload, 3000, 5_000_000), 4102000, 'extractRetryAfterMs returns full ms with raised cap');
+
+    const clsFast = classifyAttemptFailure({
+      status: 1,
+      timedOut: false,
+      stdout: payload,
+      stderr: '',
+      parsedErrors: [payload],
+    });
+    assert.equal(clsFast.failed, true);
+    assert.equal(clsFast.operational, true);
+    assert.equal(clsFast.category, 'FREE_QUOTA_EXHAUSTED');
+    assert.equal(clsFast.freeQuotaExhausted, true);
+    assert.equal(clsFast.maxRetries, 0, 'Free quota exhaustion > 60s must perform 0 retries');
+    assert.equal(clsFast.rawRetryAfterMs, 4102000);
+    assert.ok(clsFast.resetAt && Number.isFinite(Date.parse(clsFast.resetAt)));
+
+    // Legacy single-lane runner also stops immediately with exit 43 and 0 retries
+    const t = setupTask(tmpRoot, mockBin, 'T18-FREE-QUOTA-FAST');
+    t.setScenario([
+      { exitCode: 1, stderr: '', stdout: payload + '\n' },
+      { exitCode: 0, stdout: jsonlText('ses_never', 'must never be called') },
+    ]);
+    const r = runRunner(['run', '--cwd', t.repoDir, '--task', 'T18-FREE-QUOTA-FAST', '--prompt-file', t.handoffPath, '--mode', 'new', '--retry-delay-ms', '10'], t.env);
+    assert.equal(r.exitCode, 43, JSON.stringify(r.json));
+    assert.equal(r.json.status, 'STOP_ESCALATION');
+    assert.equal(r.json.failover_category, 'FREE_QUOTA_EXHAUSTED');
+    assert.equal(t.readCalls().length, 1, 'Must NOT retry or switch model on shared FreeUsageLimitError > 60s');
+    console.log('PASS T18: camelCase retryAfterMs parsed & FreeUsageLimitError > 60s fails fast (0 retries, exit 43)');
+  }
+
+  console.log('\nPASS: All 18 failover controller tests succeeded.');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
